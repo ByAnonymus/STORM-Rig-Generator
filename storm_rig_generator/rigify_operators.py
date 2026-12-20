@@ -530,12 +530,7 @@ class bfl_byanon_OT_makeExtras(ot):
     def execute(self, context):
         bone_col = context.object.data.collections['Extras']
         for bone in context.object.pose.bones:
-            cloud = False
-            for bone_parent in bone.parent_recursive:
-                if bone_parent.cloudrig_component.component_type == "Chain: Physics":
-                    cloud = True
-                    break
-            # if bone.get('marked') or bone.cloudrig_component.component_type == "Chain: Physics" or cloud: continue
+            # Only the marked flag controls inclusion, even on physics chains.
             if bone.get('marked'): continue
             for col in bone.bone.collections:
                 col.unassign(bone.bone)

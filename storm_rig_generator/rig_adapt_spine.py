@@ -14,7 +14,9 @@ def add_driver_constraint(bone, name, index_num, var, prop):
         var_x.targets[0].data_path = f'pose.bones["Properties"]["{prop}"]'
 
 def copy_bone_props(new_bone_name, old_bone, **kwargs):
-    bpy.ops.object.mode_set(mode='EDIT', toggle=False)
+    # Most callers build a chain in one edit session. Avoid an operator per copy.
+    if bpy.context.mode != "EDIT_ARMATURE":
+        bpy.ops.object.mode_set(mode='EDIT', toggle=False)
     length = kwargs.get("length", None)
     parent = kwargs.get("parent", None)
     set_as_parent = kwargs.get("set_as_parent", False)

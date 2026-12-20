@@ -1,27 +1,77 @@
 import bpy, math, os
-from .rig_adapt import mode
+from .rig_adapt import mode, set_pose_bone_selected
 
-def set_pose_bone_selected(pose_bone, selected):
-    if bpy.app.version >= (5, 0, 0):
-        pose_bone.select = selected
-    else:
-        pose_bone.bone.select = selected
 path = os.path.dirname(os.path.realpath(__file__))
+
+
+def _start_duplicate(edits, name):
+    """Select one pose bone's edit counterpart and duplicate with Blender defaults."""
+    bpy.ops.pose.select_all(action="DESELECT")
+    mode(mode="EDIT")
+    source = edits[name]
+    source.select = source.select_head = source.select_tail = True
+    bpy.ops.armature.duplicate_move()
+
+
+def _eye_offsets(edits, side):
+    """Duplicate the eyelid and its offset in one edit session per side."""
+    suffix = side.lower()
+    lid = f"!eyeup_{suffix}"
+    _start_duplicate(edits, lid)
+    offset = edits[lid + ".001"]
+    offset.name = f"!OFFSET_eye_{side}"
+    for prefix in ("!eyeup", "!eyedown", "!eye"):
+        edits[f"{prefix}_{suffix}"].parent = offset
+
+    x3 = edits[f"!eye_03.{side}"].head.x
+    x4 = edits[f"!eye_04.{side}"].head.x
+    y = edits[f"!eye_01.{side}"].head.y
+    offset.head.x = x3 + (x4 - x3) * 0.5
+    offset.tail.x = offset.head.x
+    offset.tail.z = offset.head.z
+    offset.tail.y = y - 0.01
+    offset.head.y = y - 0.015
+
+    bpy.ops.armature.duplicate_move()
+    brow = edits[f"!OFFSET_eye_{side}.001"]
+    brow.name = f"mayu_parent.{side}"
+    for i in range(1, 7):
+        edits[f"!mayu_{i:02}.{side}"].parent = brow
+    a = edits[f"!mayu_03.{side}"].head
+    b = edits[f"!mayu_04.{side}"].head
+    brow.head.z = brow.tail.z = a.z - (a.z - b.z) * 0.5
+    brow.head.x = brow.tail.x = a.x - (a.x - b.x) * 0.5
+    brow.head.y = a.y
+    brow.tail.y = brow.head.y + 0.005
+    mode(mode="POSE")
+
+
+def _lip_controls(edits, side):
+    base = f"!lip_04.{side}"
+    _start_duplicate(edits, base)
+    bpy.ops.armature.duplicate_move()
+    for index, position in enumerate(("TOP", "UNDER"), start=1):
+        # Some armatures use the next numbered lip instead of a .00x suffix.
+        control = edits.get(f"{base}.{index:03}") or edits[f"!lip_08.{side}"]
+        control.tail.z += 0.01
+        control.tail.y = control.head.y
+        if position == "UNDER":
+            control.parent = edits["!kuti_down"]
+        control.name = f"LIP_CTRL_{position}_{side}"
+    for i in (4, 3, 2, 1, 5, 6, 7):
+        edits[f"!lip_{i:02}.{side}"].parent = None
+    mode(mode="POSE")
+
+
 class FaceGenerator(bpy.types.Operator):
     bl_idname = "byanon.face_rig_generator"
     bl_label = "My Class Name"
     bl_description = "Description that shows in blender tooltips"
     bl_options = {"REGISTER", "UNDO"}
 
-
-
-
     @classmethod
     def poll(cls, context):
         return True
-
-
-
 
     def execute(self, context):
         arm = context.active_object
@@ -29,15 +79,12 @@ class FaceGenerator(bpy.types.Operator):
         self.fix_symmetry(arm)
         return {"FINISHED"}
 
-
-
-
     def fix_symmetry(self, arm):
         bones = arm.data.bones
         edit_bones = arm.data.edit_bones
         pose_bones = arm.pose.bones
-        storm1_dihh = {"04":"01","09":"06", "01":"07","02":"08","03":"09","10":"10", "08":"05", "07":"04", "06":"03", "05":"02"} #eyes
-        fuck_cc2 = {
+        storm1_eyes = {"04":"01","09":"06", "01":"07","02":"08","03":"09","10":"10", "08":"05", "07":"04", "06":"03", "05":"02"} #eyes
+        storm1_lips = {
                 "!lip01": "!lip_c00",
                 "!lip02": "!lip_l01",
                 "!lip03": "!lip_r01",
@@ -57,296 +104,42 @@ class FaceGenerator(bpy.types.Operator):
         col = arm.data.collections_all["Face"]
         arm.data.collections_all["ORG"].is_visible = True
 
-
-
-
-        if bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]["is_storm1"]:
+        is_storm1 = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]["is_storm1"]
+        if is_storm1:
             for bone in bones:
-                if bone.name in fuck_cc2.keys():
-                    bone.name = fuck_cc2[bone.name]
-                elif "!"+bone.name.removeprefix("ORG-") in fuck_cc2.keys() and bone.name.startswith("ORG-"):
-                    bone.name = "ORG-" +fuck_cc2["!"+bone.name.removeprefix("ORG-")].removeprefix("!")
+                if bone.name in storm1_lips:
+                    bone.name = storm1_lips[bone.name]
+                elif bone.name.startswith("ORG-"):
+                    lip = storm1_lips.get("!" + bone.name.removeprefix("ORG-"))
+                    if lip:
+                        bone.name = "ORG-" + lip.removeprefix("!")
         for bone in bones:
-            if bone.name.startswith("!"):
-                if bone.name[-3] == "l" and bone.name[-2::].isdigit():
-                    bone.name = bone.name[:-3:]+bone.name[-2::]+".L"
-                    set_pose_bone_selected(pose_bones[bone.name], True)
-                elif bone.name.endswith("_l"):
-                    set_pose_bone_selected(pose_bones[bone.name], True)
-                elif bone.name[-3] == "r" and bone.name[-2::].isdigit():
-                    if bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]["is_storm1"] and "eye" in bone.name:
-                        bone.name = bone.name[:-3:]+str(storm1_dihh.get(bone.name[-2::]))+".R"
-                    else:
-                        bone.name = bone.name[:-3:]+bone.name[-2::]+".R"
-            elif bone.name.startswith("ORG-"):
-                if bone.name[-3] == "l" and bone.name[-2::].isdigit():
-                    bone.name = bone.name[:-3:]+bone.name[-2::]+".L"
-                    set_pose_bone_selected(pose_bones[bone.name], True)
-                elif bone.name.endswith("_l"):
-                    set_pose_bone_selected(pose_bones[bone.name], True)
-                elif bone.name[-3] == "r" and bone.name[-2::].isdigit():
-                    if bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]["is_storm1"] and "eye" in bone.name:
-                        bone.name = bone.name[:-3:]+str(storm1_dihh.get(bone.name[-2::]))+".R"
-                    else:
-                        bone.name = bone.name[:-3:]+bone.name[-2::]+".R"
+            name = bone.name
+            if not name.startswith(("!", "ORG-")):
+                continue
+            if name[-3] == "l" and name[-2:].isdigit():
+                bone.name = name[:-3] + name[-2:] + ".L"
+                set_pose_bone_selected(pose_bones[bone.name], True)
+            elif name.endswith("_l"):
+                set_pose_bone_selected(pose_bones[name], True)
+            elif name[-3] == "r" and name[-2:].isdigit():
+                index = name[-2:]
+                if is_storm1 and "eye" in name:
+                    index = str(storm1_eyes.get(index))
+                bone.name = name[:-3] + index + ".R"
         mode(mode="EDIT")
         bpy.ops.armature.symmetrize(direction='NEGATIVE_X')
         mode(mode="POSE")
 
-
-
-
-        # EYES and EYEBROWS
-
-
-
-
-        # L
-
-
-
-
-        bpy.ops.pose.select_all(action="DESELECT")
-        mode(mode="EDIT")
-        eyeup = edit_bones["!eyeup_l"]  
-        eyeup.select = True
-        eyeup.select_head = True
-        eyeup.select_tail = True
-        bpy.ops.armature.duplicate_move()
-        mode(mode="POSE")
-        bones["!eyeup_l.001"].name = "!OFFSET_eye_L"
-        mode(mode="EDIT")
-        edit_bones["!eyeup_l"].parent = edit_bones["!OFFSET_eye_L"]
-        edit_bones["!eyedown_l"].parent = edit_bones["!OFFSET_eye_L"]
-        edit_bones["!eye_l"].parent = edit_bones["!OFFSET_eye_L"]
-
-
-
-
-        edit_bones["!OFFSET_eye_L"].head.x = edit_bones["!eye_03.L"].head.x+(edit_bones["!eye_04.L"].head.x - edit_bones["!eye_03.L"].head.x)*0.5
-        edit_bones["!OFFSET_eye_L"].tail.x = edit_bones["!OFFSET_eye_L"].head.x
-        edit_bones["!OFFSET_eye_L"].tail.z = edit_bones["!OFFSET_eye_L"].head.z
-
-
-
-
-        edit_bones["!OFFSET_eye_L"].tail.y = edit_bones["!eye_01.L"].head.y - 0.01
-        edit_bones["!OFFSET_eye_L"].head.y = edit_bones["!eye_01.L"].head.y - 0.015
-
-
-
-
-        bpy.ops.armature.duplicate_move()
-        mode(mode="POSE")
-        bones["!OFFSET_eye_L.001"].name = "mayu_parent.L"
-        mode(mode="EDIT")
-
-
-
-
-        for i in range(1, 7):
-            edit_bones[f"!mayu_0{i}.L"].parent = edit_bones["mayu_parent.L"]
-        edit_bones["mayu_parent.L"].head.z = edit_bones["!mayu_03.L"].head.z - (edit_bones["!mayu_03.L"].head.z - edit_bones["!mayu_04.L"].head.z)*0.5
-        edit_bones["mayu_parent.L"].tail.z = edit_bones["!mayu_03.L"].head.z - (edit_bones["!mayu_03.L"].head.z - edit_bones["!mayu_04.L"].head.z)*0.5
-        edit_bones["mayu_parent.L"].head.x = edit_bones["!mayu_03.L"].head.x - (edit_bones["!mayu_03.L"].head.x - edit_bones["!mayu_04.L"].head.x)*0.5
-        edit_bones["mayu_parent.L"].tail.x = edit_bones["!mayu_03.L"].head.x - (edit_bones["!mayu_03.L"].head.x - edit_bones["!mayu_04.L"].head.x)*0.5
-        edit_bones["mayu_parent.L"].head.y = edit_bones["!mayu_03.L"].head.y
-        edit_bones["mayu_parent.L"].tail.y = edit_bones["mayu_parent.L"].head.y+0.005
-
-
-
-
-        mode(mode="POSE")
-        bpy.ops.pose.select_all(action="DESELECT")
-        mode(mode="EDIT")
-        eyeup = edit_bones["!eyeup_r"]  
-        eyeup.select = True
-        eyeup.select_head = True
-        eyeup.select_tail = True
-        bpy.ops.armature.duplicate_move()
-        mode(mode="POSE")
-        bones["!eyeup_r.001"].name = "!OFFSET_eye_R"
-        mode(mode="EDIT")
-        edit_bones["!eyeup_r"].parent = edit_bones["!OFFSET_eye_R"]
-        edit_bones["!eyedown_r"].parent = edit_bones["!OFFSET_eye_R"]
-        edit_bones["!eye_r"].parent = edit_bones["!OFFSET_eye_R"]
-
-
-
-
-        edit_bones["!OFFSET_eye_R"].head.x = edit_bones["!eye_03.R"].head.x+(edit_bones["!eye_04.R"].head.x - edit_bones["!eye_03.R"].head.x)*0.5
-        edit_bones["!OFFSET_eye_R"].tail.x = edit_bones["!OFFSET_eye_R"].head.x
-        edit_bones["!OFFSET_eye_R"].tail.z = edit_bones["!OFFSET_eye_R"].head.z
-
-
-
-
-        edit_bones["!OFFSET_eye_R"].tail.y = edit_bones["!eye_01.R"].head.y - 0.01
-        edit_bones["!OFFSET_eye_R"].head.y = edit_bones["!eye_01.R"].head.y - 0.015
-
-
-
-
-        bpy.ops.armature.duplicate_move()
-        mode(mode="POSE")
-        bones["!OFFSET_eye_R.001"].name = "mayu_parent.R"
-        mode(mode="EDIT")
-
-
-
-
-        for i in range(1, 7):
-            edit_bones[f"!mayu_0{i}.R"].parent = edit_bones["mayu_parent.R"]
-        edit_bones["mayu_parent.R"].head.z = edit_bones["!mayu_03.R"].head.z - (edit_bones["!mayu_03.R"].head.z - edit_bones["!mayu_04.R"].head.z)*0.5
-        edit_bones["mayu_parent.R"].tail.z = edit_bones["!mayu_03.R"].head.z - (edit_bones["!mayu_03.R"].head.z - edit_bones["!mayu_04.R"].head.z)*0.5
-        edit_bones["mayu_parent.R"].head.x = edit_bones["!mayu_03.R"].head.x - (edit_bones["!mayu_03.R"].head.x - edit_bones["!mayu_04.R"].head.x)*0.5
-        edit_bones["mayu_parent.R"].tail.x = edit_bones["!mayu_03.R"].head.x - (edit_bones["!mayu_03.R"].head.x - edit_bones["!mayu_04.R"].head.x)*0.5
-        edit_bones["mayu_parent.R"].head.y = edit_bones["!mayu_03.R"].head.y
-        edit_bones["mayu_parent.R"].tail.y = edit_bones["mayu_parent.R"].head.y+0.005
-
-
-
-
-
-
-
-
-
-
-
-
-        # JAW/MOUTH
-        mode(mode="POSE")
-
-
-
-
-        bpy.ops.pose.select_all(action="DESELECT")
-        mode(mode="EDIT")
-
-
-
-
-        edit_bones["!lip_04.L"].select = True
-        edit_bones["!lip_04.L"].select_head = True
-        edit_bones["!lip_04.L"].select_tail = True
-        bpy.ops.armature.duplicate_move()
-        bpy.ops.armature.duplicate_move()
-        if bool(edit_bones.get("!lip_04.L.001")):
-            lip_control_name = "!lip_04.L.001"
-        else:
-            lip_control_name = "!lip_08.L"
-        edit_bones[lip_control_name].tail.z += 0.01
-        edit_bones[lip_control_name].tail.y = edit_bones[lip_control_name].head.y
-
-
-
-
-        edit_bones[lip_control_name].name = "LIP_CTRL_TOP_L"
-        if bool(edit_bones.get("!lip_04.L.002")):
-            lip_control_name = "!lip_04.L.002"
-        else:
-            lip_control_name = "!lip_08.L"
-        edit_bones[lip_control_name].tail.z += 0.01
-        edit_bones[lip_control_name].tail.y = edit_bones[lip_control_name].head.y
-
-
-
-
-        edit_bones[lip_control_name].parent = edit_bones["!kuti_down"]
-        edit_bones[lip_control_name].name = "LIP_CTRL_UNDER_L"
-        edit_bones["!lip_04.L"].parent = None
-        edit_bones["!lip_03.L"].parent = None
-        edit_bones["!lip_02.L"].parent = None
-        edit_bones["!lip_01.L"].parent = None
-        edit_bones["!lip_05.L"].parent = None
-        edit_bones["!lip_06.L"].parent = None
-        edit_bones["!lip_07.L"].parent = None
-
-
-
-
-        mode(mode="POSE")
-
-
-
-
-        self.add_face_constraint("!lip_04.L", 0.75)
-        self.add_face_constraint("!lip_03.L", 0.5)
-        self.add_face_constraint("!lip_02.L", 0.25)
-        self.add_face_constraint("!lip_01.L", 0.1)
-        self.add_face_constraint("!lip_07.L", 0.5, subtarget1="LIP_CTRL_UNDER_L", subtarget2="!kuti_down")
-        self.add_face_constraint("!lip_06.L", 0.25, subtarget1="LIP_CTRL_UNDER_L", subtarget2="!kuti_down")
-        self.add_face_constraint("!lip_05.L", 0.1, subtarget1="LIP_CTRL_UNDER_L", subtarget2="!kuti_down")
-
-
-
-
-        # OTHER SIDE
-        bpy.ops.pose.select_all(action="DESELECT")
-        mode(mode="EDIT")
-
-
-
-
-        edit_bones["!lip_04.R"].select = True
-        edit_bones["!lip_04.R"].select_head = True
-        edit_bones["!lip_04.R"].select_tail = True
-        bpy.ops.armature.duplicate_move()
-        bpy.ops.armature.duplicate_move()
-        if bool(edit_bones.get("!lip_04.R.001")):
-            lip_control_name = "!lip_04.R.001"
-        else:
-            lip_control_name = "!lip_08.R"
-        edit_bones[lip_control_name].tail.z += 0.01
-        edit_bones[lip_control_name].tail.y = edit_bones[lip_control_name].head.y
-
-
-
-
-        edit_bones[lip_control_name].name = "LIP_CTRL_TOP_R"
-        if bool(edit_bones.get("!lip_04.R.002")):
-            lip_control_name = "!lip_04.R.002"
-        else:
-            lip_control_name = "!lip_08.R"
-        edit_bones[lip_control_name].tail.z += 0.01
-        edit_bones[lip_control_name].tail.y = edit_bones[lip_control_name].head.y
-
-
-
-
-        edit_bones[lip_control_name].parent = edit_bones["!kuti_down"]
-        edit_bones[lip_control_name].name = "LIP_CTRL_UNDER_R"
-        edit_bones["!lip_04.R"].parent = None
-        edit_bones["!lip_03.R"].parent = None
-        edit_bones["!lip_02.R"].parent = None
-        edit_bones["!lip_01.R"].parent = None
-        edit_bones["!lip_05.R"].parent = None
-        edit_bones["!lip_06.R"].parent = None
-        edit_bones["!lip_07.R"].parent = None
-
-
-
-
-        mode(mode="POSE")
-
-
-
-
-        self.add_face_constraint("!lip_04.R", 0.75, subtarget1="LIP_CTRL_TOP_R")
-        self.add_face_constraint("!lip_03.R", 0.5, subtarget1="LIP_CTRL_TOP_R")
-        self.add_face_constraint("!lip_02.R", 0.25, subtarget1="LIP_CTRL_TOP_R")
-        self.add_face_constraint("!lip_01.R", 0.1, subtarget1="LIP_CTRL_TOP_R")
-        self.add_face_constraint("!lip_07.R", 0.5, subtarget1="LIP_CTRL_UNDER_R", subtarget2="!kuti_down")
-        self.add_face_constraint("!lip_06.R", 0.25, subtarget1="LIP_CTRL_UNDER_R", subtarget2="!kuti_down")
-        self.add_face_constraint("!lip_05.R", 0.1, subtarget1="LIP_CTRL_UNDER_R", subtarget2="!kuti_down")
-
-
-
-
-
-
-
+        for side in ("L", "R"):
+            _eye_offsets(edit_bones, side)
+
+        for side in ("L", "R"):
+            _lip_controls(edit_bones, side)
+            for i, weight in ((4, 0.75), (3, 0.5), (2, 0.25), (1, 0.1)):
+                self.add_face_constraint(f"!lip_{i:02}.{side}", weight, f"LIP_CTRL_TOP_{side}")
+            for i, weight in ((7, 0.5), (6, 0.25), (5, 0.1)):
+                self.add_face_constraint(f"!lip_{i:02}.{side}", weight, f"LIP_CTRL_UNDER_{side}", "!kuti_down")
 
         # JAW
         bpy.ops.pose.select_all(action="DESELECT")
@@ -365,30 +158,18 @@ class FaceGenerator(bpy.types.Operator):
         edit_bones["!kuti_down"].select_tail = True
         bpy.ops.armature.duplicate_move()
 
-
-
-
         edit_bones["!kuti_down.001"].name = "JAW_CTRL"
         edit_bones["!kuti_down"].parent = edit_bones["JAW_CTRL"]
-
-
-
 
         edit_bones["JAW_TARGET"].head.z = edit_bones["!lip_c00"].head.z - (edit_bones["!nose"].head.z -edit_bones["!lip_c00"].head.z)
         edit_bones["JAW_TARGET"].head.y = edit_bones["!lip_03.L"].head.y
         edit_bones["JAW_TARGET"].tail.z = edit_bones["JAW_TARGET"].head.z
         edit_bones["JAW_TARGET"].tail.y = edit_bones["JAW_TARGET"].head.y + 0.01
 
-
-
-
         edit_bones["JAW_CTRL"].tail.y = edit_bones["JAW_TARGET"].head.y
         edit_bones["JAW_CTRL"].tail.z = edit_bones["JAW_TARGET"].head.z
         edit_bones["JAW_CTRL"].tail.x = edit_bones["JAW_TARGET"].head.x
         edit_bones["JAW_CTRL"].roll = edit_bones["JAW_TARGET"].roll
-
-
-
 
         mode(mode="POSE")
         constraint = pose_bones["JAW_CTRL"].constraints.new("DAMPED_TRACK")
@@ -404,17 +185,11 @@ class FaceGenerator(bpy.types.Operator):
         constraint.target_space = "LOCAL"
         constraint.owner_space = "LOCAL"
 
-
-
-
         # FACE BONES
         bpy.ops.pose.select_all(action="DESELECT")
         mode(mode="EDIT")
         edit_bones["!face01"].parent = edit_bones["!face02"].parent
         edit_bones["!face03"].parent = edit_bones["!face02"].parent
-
-
-
 
         edit_bones["!face01"].select = True
         edit_bones["!face01"].select_head = True
@@ -430,34 +205,15 @@ class FaceGenerator(bpy.types.Operator):
         edit_bones["!face02.001"].name = "!face02_CTRL"
         edit_bones["!face03.001"].name = "!face03_CTRL"
 
-
-
-
         edit_bones["!face01"].parent = edit_bones["!face01_CTRL"]
         edit_bones["!face02"].parent = edit_bones["!face02_CTRL"]
         edit_bones["!face03"].parent = edit_bones["!face03_CTRL"]
 
-
-
-
         edit_bones["!face01_CTRL"].tail.y = edit_bones["!face01_CTRL"].head.y + (edit_bones["!face01_CTRL"].head.y - edit_bones["!OFFSET_eye_L"].head.y) * 0.5
-
-
-
 
         edit_bones["!face02_CTRL"].tail.y = edit_bones["!face02_CTRL"].head.y + (edit_bones["!face02_CTRL"].head.y - edit_bones["!OFFSET_eye_L"].head.y) * 0.5
 
-
-
-
         edit_bones["!face03_CTRL"].tail.y = edit_bones["!face03_CTRL"].head.y + (edit_bones["!face03_CTRL"].head.y - edit_bones["!OFFSET_eye_L"].head.y) * 0.5
-
-
-
-
-
-
-
 
         mode(mode="POSE")
         pose_bones["!face01_CTRL"].custom_shape_scale_xyz = [4,4,1.5]
@@ -466,146 +222,39 @@ class FaceGenerator(bpy.types.Operator):
         pose_bones["!face03_CTRL"].custom_shape_scale_xyz = [4,4,1.5]
         pose_bones["!face03_CTRL"].custom_shape_translation[2] = -0.035
 
-
-
-
         # EYE CONTROL
-        bpy.ops.pose.select_all(action="DESELECT")
-        mode(mode="EDIT")
+        source = bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name]
+        prefix = source.pose.bones["pelvis"].parent.name
+        rig = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
+        for side in ("L", "R"):
+            offset = f"!OFFSET_eye_{side}"
+            _start_duplicate(edit_bones, offset)
+            control = edit_bones[offset + ".001"]
+            control.name = f"EYE_CTRL_{side}"
+            control.head.y -= 0.07
+            control.tail.y -= 0.07
+            control.length *= 5
+            mode(mode="POSE")
 
-
-
-
-        edit_bones["!OFFSET_eye_L"].select = True
-        edit_bones["!OFFSET_eye_L"].select_head = True
-        edit_bones["!OFFSET_eye_L"].select_tail = True
-        bpy.ops.armature.duplicate_move()
-
-
-
-
-        edit_bones["!OFFSET_eye_L.001"].name = "EYE_CTRL_L"
-        edit_bones["EYE_CTRL_L"].head.y-= 0.07
-        edit_bones["EYE_CTRL_L"].tail.y -= 0.07
-        edit_bones["EYE_CTRL_L"].length *= 5
-
-
-
-
-
-
-
-
-
-
-
-
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"]
-        for i in range(1, 5):
-            bpy.context.active_object.material_slots[0].material.node_tree.driver_remove(f"nodes[\"uvOffset0\"].inputs[{i}].default_value")
-
-
-
-
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-        mode(mode="POSE")
-        bpy.ops.pose.select_all(action="DESELECT")
-        mode(mode="EDIT")
-
-
-
-
-        edit_bones["!OFFSET_eye_R"].select = True
-        edit_bones["!OFFSET_eye_R"].select_head = True
-        edit_bones["!OFFSET_eye_R"].select_tail = True
-        bpy.ops.armature.duplicate_move()
-
-
-
-
-        edit_bones["!OFFSET_eye_R.001"].name = "EYE_CTRL_R"
-        edit_bones["EYE_CTRL_R"].head.y-= 0.07
-        edit_bones["EYE_CTRL_R"].tail.y -= 0.07
-        edit_bones["EYE_CTRL_R"].length *= 5
-
-
-
-
-        mode(mode="POSE")
-        bpy.ops.pose.select_all(action="DESELECT")
-        mode(mode="EDIT")
-        edit_bones["EYE_CTRL_R"].select = True
-        edit_bones["EYE_CTRL_R"].select_head = True
-        edit_bones["EYE_CTRL_R"].select_tail = True
-        bpy.ops.armature.duplicate_move()
-
-
-
-
-        edit_bones["EYE_CTRL_R.001"].name = "EYE_CTRL_PARENT"
-        edit_bones["EYE_CTRL_R"].parent = edit_bones["EYE_CTRL_PARENT"]
-        edit_bones["EYE_CTRL_L"].parent = edit_bones["EYE_CTRL_PARENT"]
+        _start_duplicate(edit_bones, "EYE_CTRL_R")
+        parent = edit_bones["EYE_CTRL_R.001"]
+        parent.name = "EYE_CTRL_PARENT"
+        edit_bones["EYE_CTRL_R"].parent = parent
+        edit_bones["EYE_CTRL_L"].parent = parent
+        parent.head.x += (edit_bones["EYE_CTRL_L"].head.x - parent.head.x) * 0.5
+        parent.tail.x = parent.head.x
+        parent.length *= 4.5
         mode(mode="OBJECT")
 
-
-
-
-        bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"
-
-
-
-
-
-
-
-
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"]
-        for i in range(1, 5):
-            bpy.context.active_object.material_slots[0].material.node_tree.driver_remove(f"nodes[\"uvOffset0\"].inputs[{i}].default_value")
-
-
-
-
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-        mode(mode="EDIT")
-        edit_bones["EYE_CTRL_PARENT"].head.x += (edit_bones["EYE_CTRL_L"].head.x-edit_bones["EYE_CTRL_PARENT"].head.x)*.5
-        edit_bones["EYE_CTRL_PARENT"].tail.x = edit_bones["EYE_CTRL_PARENT"].head.x
-        edit_bones["EYE_CTRL_PARENT"].length*=4.5
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-
-
-
-
-
-
-
-
-        mode(mode="OBJECT")
-
-
-
-
-        bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"
-
-
-
-
-
-
-
-
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"]
-        for i in range(1, 5):
-            bpy.context.active_object.material_slots[0].material.node_tree.driver_remove(f"nodes[\"uvOffset0\"].inputs[{i}].default_value")
-
-
-
-
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
+        # The imported UV drivers belong to the node trees. Access them directly
+        # without changing active mesh or editing the armature a second time.
+        for suffix in ("r", "l"):
+            eye = bpy.data.objects[f"{prefix} eye_{suffix}"]
+            tree = eye.material_slots[0].material.node_tree
+            for i in range(1, 5):
+                tree.driver_remove(f'nodes["uvOffset0"].inputs[{i}].default_value')
+        bpy.context.view_layer.objects.active = rig
         mode(mode="POSE")
-
-
-
 
         # FACE COLLECTION
         for i in range(1, 10):
@@ -627,9 +276,6 @@ class FaceGenerator(bpy.types.Operator):
         for i in range(1,5):
             self.add_to_col_exclusive(bones[f"!tongue0{i}"], col)
 
-
-
-
         self.add_to_col_exclusive(bones[f"!lip_c00"], col)
         self.add_to_col_exclusive(bones[f"!lip_c10"], col)
         self.add_to_col_exclusive(bones[f"JAW_TARGET"], col)
@@ -638,9 +284,6 @@ class FaceGenerator(bpy.types.Operator):
         self.add_to_col_exclusive(bones["!face02_CTRL"], col)
         self.add_to_col_exclusive(bones["!face03_CTRL"], col)
 
-
-
-
         self.add_to_col_exclusive(bones["!nose"], col)
         self.add_to_col_exclusive(bones["!jaw"], col)
         self.add_to_col_exclusive(bones["!upper teeth"], col)
@@ -648,69 +291,39 @@ class FaceGenerator(bpy.types.Operator):
         self.add_to_col_exclusive(bones["!kuti_up"], col)
         self.add_to_col_exclusive(bones["!kuti_down"], col)
 
-
-
-
         self.add_to_col_exclusive(bones["!eyedown_l"], col)
         self.add_to_col_exclusive(bones["!eyeup_l"], col)
         self.add_to_col_exclusive(bones["!eyedown_r"], col)
         self.add_to_col_exclusive(bones["!eyeup_r"], col)
 
-
-
-
         self.add_to_col_exclusive(bones["JAW_CTRL"], arm.data.collections_all["ORG"])
-
-
-
 
         pose_bones["LIP_CTRL_TOP_L"].custom_shape_translation[1] = 0.001
         pose_bones["LIP_CTRL_UNDER_L"].custom_shape_translation[1] = -0.001
         pose_bones["LIP_CTRL_TOP_R"].custom_shape_translation[1] = 0.001
         pose_bones["LIP_CTRL_UNDER_R"].custom_shape_translation[1] = -0.001
 
-
-
-
         pose_bones["EYE_CTRL_PARENT"].custom_shape_scale_xyz[1] = 0.4
         pose_bones["EYE_CTRL_PARENT"].custom_shape_scale_xyz[2] = 0.4
-
-
-
 
         pose_bones["EYE_CTRL_R"].custom_shape = pose_bones["neck.001"].custom_shape
         pose_bones["EYE_CTRL_L"].custom_shape = pose_bones["neck.001"].custom_shape
 
-
-
-
         pose_bones["!OFFSET_eye_L"].custom_shape = pose_bones["neck.001"].custom_shape
         pose_bones["!OFFSET_eye_R"].custom_shape = pose_bones["neck.001"].custom_shape
 
-
-
-
         pose_bones["EYE_CTRL_R"].custom_shape_translation[1] = -0.01
         pose_bones["EYE_CTRL_L"].custom_shape_translation[1] = -0.01
-
-
-
 
         pose_bones["!OFFSET_eye_L"].custom_shape_scale_xyz[0] = 6
         pose_bones["!OFFSET_eye_R"].custom_shape_scale_xyz[0] = 6
         pose_bones["!OFFSET_eye_L"].custom_shape_scale_xyz[2] = 6
         pose_bones["!OFFSET_eye_R"].custom_shape_scale_xyz[2] = 6
 
-
-
-
         pose_bones["mayu_parent.L"].custom_shape_scale_xyz[0] = 12
         pose_bones["mayu_parent.L"].custom_shape_scale_xyz[1] = 2
         pose_bones["mayu_parent.L"].custom_shape_scale_xyz[2] = 2
         pose_bones["mayu_parent.L"].custom_shape_rotation_euler[1] = math.radians(-10)
-
-
-
 
         with bpy.data.libraries.load(f"{path}/blender/geo_node.blend") as (data_from, data_to):
             data_to.node_groups = data_from.node_groups
@@ -719,120 +332,37 @@ class FaceGenerator(bpy.types.Operator):
         obj_l = bpy.data.objects["EYE_CTRL_L"]
         obj_r = bpy.data.objects["EYE_CTRL_R"]
 
-
-
-
         obj_l.name += "_" + bpy.context.scene.byanon_active_storm_rig.name
         obj_r.name += "_" + bpy.context.scene.byanon_active_storm_rig.name
 
+        for side, obj in (("L", obj_l), ("R", obj_r)):
+            obj.constraints["COPY_PARENT"].target = rig
+            obj.constraints["COPY_PARENT"].subtarget = "EYE_CTRL_PARENT"
+            obj.constraints[f"COPY_{side}"].target = rig
+            obj.constraints[f"COPY_{side}"].subtarget = f"EYE_CTRL_{side}"
 
+        for side in ("L", "R"):
+            eye = bpy.data.objects[f"{prefix} eye_{side.lower()}"]
+            bpy.context.view_layer.objects.active = eye
+            mod = eye.modifiers.new(name="GEO NODE", type="NODES")
+            mod.node_group = bpy.data.node_groups[f"EYE_{side}"]
+            tree = eye.material_slots[0].material.node_tree
+            for index, attribute in enumerate(("eye_empty_x", "eye_empty_y"), start=1):
+                node = tree.nodes.new("ShaderNodeAttribute")
+                node.name = node.attribute_name = attribute
+                for uv in ("uvOffset0", "uvOffset1"):
+                    if uv in tree.nodes:
+                        tree.links.new(node.outputs["Vector"], tree.nodes[uv].inputs[index])
 
-
-        obj_l.constraints["COPY_PARENT"].target = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-        obj_l.constraints["COPY_PARENT"].subtarget = "EYE_CTRL_PARENT"
-        obj_l.constraints["COPY_L"].target = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-        obj_l.constraints["COPY_L"].subtarget = "EYE_CTRL_L"
-
-
-
-
-        obj_r.constraints["COPY_PARENT"].target = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-        obj_r.constraints["COPY_PARENT"].subtarget = "EYE_CTRL_PARENT"
-        obj_r.constraints["COPY_R"].target = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-        obj_r.constraints["COPY_R"].subtarget = "EYE_CTRL_R"
-
-
-
-
-        obj_name = bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"
-        bpy.context.view_layer.objects.active = bpy.data.objects[obj_name]
-
-
-
-
-        mod = bpy.data.objects[obj_name].modifiers.new(name = "GEO NODE", type='NODES')
-        mod.node_group = bpy.data.node_groups["EYE_L"]
-        material = bpy.context.active_object.material_slots[0].material
-        nodes = material.node_tree.nodes
-        links = material.node_tree.links
-
-
-
-
-        node = nodes.new("ShaderNodeAttribute")
-        node.name = "eye_empty_x"
-        node.attribute_name = "eye_empty_x"
-
-
-
-
-        if nodes.get("uvOffset0"):
-            links.new(node.outputs["Vector"], nodes["uvOffset0"].inputs[1])
-        if nodes.get("uvOffset1"):
-            links.new(node.outputs["Vector"], nodes["uvOffset1"].inputs[1])
-
-
-
-
-        node = nodes.new("ShaderNodeAttribute")
-        node.name = "eye_empty_y"
-        node.attribute_name = "eye_empty_y"
-        if nodes.get("uvOffset0"):
-            links.new(node.outputs["Vector"], nodes["uvOffset0"].inputs[2])
-        if nodes.get("uvOffset1"):
-            links.new(node.outputs["Vector"], nodes["uvOffset1"].inputs[2])
-
-
-
-
-        obj_name = bpy.data.objects[bpy.context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"
-        bpy.context.view_layer.objects.active = bpy.data.objects[obj_name]
-        mod = bpy.data.objects[obj_name].modifiers.new(name = "GEO NODE", type='NODES')
-        mod.node_group = bpy.data.node_groups["EYE_R"]
-
-
-
-
-        material = bpy.context.active_object.material_slots[0].material
-        nodes = material.node_tree.nodes
-        links = material.node_tree.links
-
-
-
-
-        node = nodes.new("ShaderNodeAttribute")
-        node.name = "eye_empty_x"
-        node.attribute_name = "eye_empty_x"
-
-
-
-
-        if nodes.get("uvOffset0"):
-            links.new(node.outputs["Vector"], nodes["uvOffset0"].inputs[1])
-        if nodes.get("uvOffset1"):
-            links.new(node.outputs["Vector"], nodes["uvOffset1"].inputs[1])
-
-
-
-
-        node = nodes.new("ShaderNodeAttribute")
-        node.name = "eye_empty_y"
-        node.attribute_name = "eye_empty_y"
-        if nodes.get("uvOffset0"):
-            links.new(node.outputs["Vector"], nodes["uvOffset0"].inputs[2])
-        if nodes.get("uvOffset1"):
-            links.new(node.outputs["Vector"], nodes["uvOffset1"].inputs[2])
-
-
-
-
-        bpy.context.view_layer.objects.active = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
+        bpy.context.view_layer.objects.active = rig
         mode(mode="POSE")
         arm.data.collections_all["ORG"].is_visible = False
+
     def add_to_col_exclusive(self,bone,col):
         for collection in tuple(bone.collections):
             collection.unassign(bone)
         col.assign(bone)
+
     def add_face_constraint(self, bone_name, inf, subtarget1="LIP_CTRL_TOP_L", subtarget2="!kuti_up"):
         pose_bones = bpy.context.active_object.pose.bones
         constraint = pose_bones[bone_name].constraints.new("ARMATURE")
@@ -844,35 +374,6 @@ class FaceGenerator(bpy.types.Operator):
         constraint.targets[1].target = pose_bones["!OFFSET_eye_L"].id_data
         constraint.targets[1].subtarget = subtarget2
         constraint.targets[1].weight = 1-inf
-    # def add_eye_driver(self, index=0, side="L", location=0):
-    #     input =1 if location == 0 else 2
-    #     if bool(bpy.context.active_object.material_slots[0].material.node_tree.nodes.get(f"uvOffset{index}")):
-    #         driver = bpy.context.active_object.material_slots[0].material.node_tree.driver_add(f"nodes[\"uvOffset{index}\"].inputs[{input}].default_value").driver
-    #         driver.type = "SCRIPTED"
-    #         def_value = bpy.context.active_object.material_slots[0].material.node_tree.nodes[f"uvOffset{index}"].inputs[input].default_value
-    #         if input == 1:
-    #             # HelloWorld(print);
-    #             driver.expression = f"{def_value}-(child+parent)*2"
-    #         else:
-    #             driver.expression = f"{def_value}+(child+parent)*2"
-
-
-
-
-    #         var = driver.variables.new()
-    #         var.name = "child"
-    #         var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-    #         var.targets[0].data_path = f'pose.bones["EYE_CTRL_{side}"].location[{location}]'
-
-
-
-
-    #         var = driver.variables.new()
-    #         var.name = "parent"
-    #         var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-    #         var.targets[0].data_path = f'pose.bones["EYE_CTRL_PARENT"].location[{location}]'
-
-
 
 
 class BakeEyes(bpy.types.Operator):
@@ -886,9 +387,6 @@ class BakeEyes(bpy.types.Operator):
     )
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self)
-
-
-
 
     def execute(self, context):
         i = 0
@@ -918,9 +416,6 @@ class BakeEyes(bpy.types.Operator):
                     obj_name = bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"
                 else:
                     obj_name = bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"
-
-
-
 
                 def material_bullshit(obj_name):
                     context.view_layer.objects.active = bpy.data.objects[obj_name]
@@ -985,9 +480,6 @@ class BakeEyes(bpy.types.Operator):
             mat.material = bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"].material_slots[0].material
             mat.name = slot_name+"::"+mat.material.name
 
-
-
-
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"].material_slots[0].material.node_tree.nodes["SceneUVoffset0"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].uvOffset0"
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"].material_slots[0].material.node_tree.nodes["SceneUVscale0"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].uvScale0"
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_l"].material_slots[0].material.node_tree.nodes["SceneUVoffset1"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].uvOffset1"
@@ -1000,22 +492,14 @@ class BakeEyes(bpy.types.Operator):
             mat.material = bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"].material_slots[0].material
             mat.name = slot_name+"::"+mat.material.name
 
-
-
-
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"].material_slots[0].material.node_tree.nodes["SceneUVoffset0"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].uvOffset0"
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"].material_slots[0].material.node_tree.nodes["SceneUVscale0"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].uvScale0"
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"].material_slots[0].material.node_tree.nodes["SceneUVoffset1"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].uvOffset1"
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"].material_slots[0].material.node_tree.nodes["SceneUVscale1"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].uvScale1"
             bpy.data.objects[bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones["pelvis"].parent.name+" eye_r"].material_slots[0].material.node_tree.nodes["SceneBlendRate"].attribute_name = f"xfbin_scene.xfbin_materials[\"{mat.name}\"].blendRate"
 
-
-
         self.execute(context)
         return {"FINISHED"}
-
-
-
 
 classes = [FaceGenerator, BakeEyes]
 def register():

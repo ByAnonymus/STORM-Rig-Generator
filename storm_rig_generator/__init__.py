@@ -12,11 +12,11 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 bl_info = {
-    "name": "Storm_rig",
+    "name": "STORM Rig Generator",
     "author": "ByAnon",
     "description": "",
-    "blender": (3, 4, 0),
-    "version": (2, 0, 0),
+    "blender": (4, 2, 0),
+    "version": (2, 1, 0),
     "location": "",
     "warning": "",
     "category": "Generic",

@@ -1,11 +1,13 @@
-schema_version = "1.0.1"
+schema_version = "1.0.0"
 
 id = "storm_rig_generator"
-version = "2.0.4"
+version = "2.1.0"
 
 name = "STORM Rig Generator"
-tagline = "Control rig for STORM armatures"
+tagline = "Generate Rigify controls and bake animation for STORM armatures"
 maintainer = "ByAnon"
+website = "https://github.com/ByAnonymus/STORM-Rig-Generator"
+tags = ["Rigging", "Animation"]
 
 type = "add-on"
 
@@ -17,3 +19,12 @@ license = [
 
 [permissions]
 files = "Access files for rig generation"
+
+[build]
+paths_exclude_pattern = [
+    "__pycache__/",
+    ".*",
+    "*.zip",
+    "*.blend1",
+    "/index.json",
+]

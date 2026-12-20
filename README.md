@@ -2,10 +2,22 @@
 
 ### Simplifies the creation of a Rigify rig for a STORM armature to one click
 
+**STORM Rig Adapter** automatically transfers an existing action or playing NLA strip. It builds the rig at rest, restores the source animation, and bakes eligible controls into an action on the generated rig. It removes the temporary armature, attaches the original STORM armature to the generated rig, and leaves the rig active in Pose Mode. **Animation transfer** runs the same bake on a rig you've already generated. For a static source, the adapter generates and attaches the rig directly.
 
+## Install or update in Blender
 
-Credits: HisAnimations for Rigi-All, which this addon is based on. https://github.com/hisprofile/rigi-all
+1. Open **Edit → Preferences → Get Extensions → Repositories** and choose **Add Remote Repository**.
+2. Paste the repository URL below and add it.
+3. Search for **STORM Rig Generator** and click **Install**. For an existing installation from this repository, refresh the extension list and click **Update**.
 
-INSTALL BY ADDING A NEW REMOTE REPOSITORY IN THE GET EXTENSIONS TAB
+```text
+https://raw.githubusercontent.com/ByAnonymus/STORM-Rig-Generator/main/storm_rig_generator/index.json
+```
 
-The URL: [https://raw.githubusercontent.com/ByAnonymus/STORM-Rig-Generator/main/storm_rig_generator/index.json](https://raw.githubusercontent.com/ByAnonymus/STORM-Rig-Generator/main/storm_rig_generator/index.json)
+For **Install from Disk**, download the `storm_rig_generator_*.zip` asset from the [latest release](https://github.com/ByAnonymus/STORM-Rig-Generator/releases/latest).
+
+Enable **Rigify** and **HydraTools** before running the adapter. **Bake Eyes** also uses the Blender XFBIN Importer.
+
+For the code map, performance notes, regression tests and local builds, see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+Based on [Rigi-All](https://github.com/hisprofile/rigi-all) by HisAnimations.

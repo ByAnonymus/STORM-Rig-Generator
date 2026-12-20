@@ -1,7 +1,19 @@
-import bpy, json, os, math, re
-from pathlib import Path
+import math
+import re
+from contextlib import closing
+
+import bpy
+from bpy_extras import anim_utils
+
+from .source_animation import (
+    _TRANSFORMS, _set_channels, _snapshot, copy_for_generation, rest_for_generation, transfer_frames,
+    visible_source,
+)
 from .rig_adapt_spine import copy_bone_props
 from .physics import physics_generate
+from .rig_fingers import build_fingers
+from .rig_limbs import align_twists, configure_twists, create_stretch_bones, configure_stretch
+
 mode = bpy.ops.object.mode_set
 
 def _pose_bone_state_owner(pose_bone):
@@ -16,6 +28,17 @@ def is_pose_bone_selected(pose_bone):
 
 def set_pose_bone_hidden(pose_bone, hidden):
     _pose_bone_state_owner(pose_bone).hide = hidden
+
+
+def _show_generation_bones(obj):
+    """Let the chain operators select bones on a temporary armature copy."""
+    for collection in obj.data.collections_all:
+        collection.is_solo = False
+        collection.is_visible = True
+    for bone in obj.pose.bones:
+        set_pose_bone_hidden(bone, False)
+        bone.bone.hide_select = False
+
 
 def isolate(context: bpy.types.Context, object):
     [obj.select_set(False) for obj in bpy.data.objects]
@@ -81,151 +104,216 @@ def set_parents():
         # con.target = bpy.context.active_object
         # con.subtarget = parent_bone
     bpy.ops.object.mode_set(mode='POSE')
-def bonemerge(i, obj, **kwargs):
-    loc = "BONEMERGE-ATTACH-LOC"
-    rot = "BONEMERGE-ATTACH-ROT"
-    scale = "BONEMERGE-ATTACH-SCALE"
-    only_1st_layer = kwargs.get("only_1_layer", False)
-    only_in_list = kwargs.get("only_in_list", False)
-    lst = ["hand_ik.L", "clavicle.L", "upperarm_ik.L", "thigh_ik.L", "foot_ik.L", "toe0_ik.L", "hand_ik.R", "clavicle.R", "upperarm_ik.R", "thigh_ik.R", "foot_ik.R", "toe0_ik.R", "head", "neck", "torso", "chest"]
-    subtarget_name = kwargs.get("subtarget", 0)
-    
-    for ii in i.pose.bones:
-        if not obj.pose.bones.get(ii.name):
-            print("NOT FOUND:", ii.name)
-            continue
-        if only_1st_layer:
-            if bpy.app.version[0]<4:
-                if i.data.bones[ii.name].layers[0]:
-                    proceed = True
-                else:
-                    proceed = False
-            else:
-                if "STORM" in i.data.bones[ii.name].collections:
-                    proceed = True
-                else:
-                    proceed = False
-        elif only_in_list:
-            if ii.name in lst:
-                proceed = True
-            else:
-                proceed = False
-        else:
-            proceed = True
-        if not proceed:
-            continue
-        subtarget = ii.name
-        if ii.constraints.get(loc) == None: # check if constraints already exist. if so, swap targets. if not, create constraints.
-            ii.constraints.new('COPY_SCALE').name = scale
-            ii.constraints.new('COPY_LOCATION').name = loc
-            ii.constraints.new('COPY_ROTATION').name = rot
-        LOC = ii.constraints[loc]
-        ROT = ii.constraints[rot]
-        LOC.target = obj
-        LOC.subtarget = subtarget
-        ROT.target = obj
-        ROT.subtarget = subtarget
-        # ROT.target_space = 'LOCAL_WITH_PARENT'
-        # ROT.owner_space = 'LOCAL'
+_CONTROL_NAMES = frozenset({
+    "hand_ik.L", "clavicle.L", "upperarm_ik.L", "thigh_ik.L", "foot_ik.L", "toe0_ik.L",
+    "hand_ik.R", "clavicle.R", "upperarm_ik.R", "thigh_ik.R", "foot_ik.R", "toe0_ik.R",
+    "head", "neck", "torso", "chest",
+})
+_TRANSFER_EXCLUDED = frozenset({"STORM", "DEF", "ORG", "MCH"})
+_BONEMERGE_TYPES = {
+    "BONEMERGE-ATTACH-SCALE": "COPY_SCALE",
+    "BONEMERGE-ATTACH-LOC": "COPY_LOCATION",
+    "BONEMERGE-ATTACH-ROT": "COPY_ROTATION",
+}
 
-        SCALE = ii.constraints[scale]
-        SCALE.target = obj
-        SCALE.subtarget = subtarget 
+
+def _remove_bonemerge(bone):
+    for constraint in tuple(bone.constraints):
+        if "BONEMERGE" in constraint.name:
+            bone.constraints.remove(constraint)
+
+
+def _exclude_from_transfer(bone):
+    if bpy.app.version[0] < 4:
+        return any(bone.layers[index] for index in (0, 29, 30, 31))
+    return any(col.name in _TRANSFER_EXCLUDED for col in bone.collections)
+
+
+def bonemerge(i, obj, **kwargs):
+    """Attach matching pose bones, reusing the original three named constraints."""
+    only_first = kwargs.get("only_1_layer", False)
+    only_controls = kwargs.get("only_in_list", False)
+    targets = obj.pose.bones
+    for bone in i.pose.bones:
+        name = bone.name
+        if not targets.get(name):
+            print("NOT FOUND:", name)
+            continue
+        if only_first:
+            if bpy.app.version[0] < 4:
+                if not bone.bone.layers[0]:
+                    continue
+            elif "STORM" not in bone.bone.collections:
+                continue
+        elif only_controls and name not in _CONTROL_NAMES:
+            continue
+
+        for key in _BONEMERGE_TYPES:
+            _set_bonemerge_constraint(bone, obj, key, bone.constraints.get(key))
+
+
+def _set_bonemerge_constraint(bone, target, name, constraint=None):
+    if constraint is None:
+        constraint = bone.constraints.new(_BONEMERGE_TYPES[name])
+        constraint.name = name
+    constraint.target = target
+    constraint.subtarget = bone.name
+    return constraint
+
+
+def _reparent_generated_bones(rig):
+    """Keep parent assignment order, including tweak before extra overrides.
+
+    EditBone lookup by name can scan a linked list. This index is valid only
+    during this pass, which never adds, removes or renames an edit bone.
+    """
+    edits = {bone.name: bone for bone in rig.data.edit_bones}
+    underlying = []
+    org_twists = []
+    disconnect = []
+    originals = []
+    for bone in rig.data.bones:
+        name = bone.name
+        if "underlying" in bone.collections:
+            underlying.append(name)
+        elif " bone" in name:
+            if "ORG" in name:
+                org_twists.append((name, bone.parent.name))
+            elif "DEF" not in name:
+                edits[name].parent = edits.get(name.replace("!", "ORG-"))
+        if "MCH" not in name:
+            disconnect.append(name)
+        if name.startswith("ORG-"):
+            originals.append(name)
+
+    for name, parent in org_twists:
+        edits[name].parent = edits.get("DEF-" + parent.removeprefix("ORG-!").removeprefix("ORG-"))
+    for prefix, suffix in (("", "_tweak"), ("!", "")):
+        for name in underlying:
+            left = prefix + name.removeprefix("l ") + suffix + ".L"
+            right = prefix + name.removeprefix("r ") + suffix + ".R"
+            parent = edits.get(left) or edits.get(right)
+            if parent:
+                edits[name].parent = parent
+    for name in disconnect:
+        print("bone_to_remove_connect: ", name)
+        edits[name].use_connect = False
+    for name in originals:
+        constraints = rig.pose.bones[name].constraints
+        copy = constraints.get("Copy Transforms")
+        if copy and copy.subtarget == name.replace("ORG-", "!"):
+            constraints.remove(copy)
+
+
+def _strip_bone_markers(bones):
+    # Live lookup matters here: a previous rename can claim the same name.
+    for bone in bones:
+        if "!" in bone.name:
+            name = bone.name.replace("!", "")
+            if not bones.get(name) and "Extras" not in bone.collections:
+                bone.name = name
+
+
+def _strip_driver_markers(rig):
+    """Reassign even unchanged paths to refresh Rigify drivers after renames."""
+    for owner in (rig, rig.data):
+        if not owner.animation_data:
+            continue
+        for curve in owner.animation_data.drivers:
+            for variable in curve.driver.variables:
+                for target in variable.targets:
+                    target.data_path = target.data_path.replace("!", "")
+            curve.data_path = curve.data_path.replace("!", "")
+
+
 class STORM_Adapt_Operator(bpy.types.Operator):
     bl_idname = "byanon.storm_rig_adapter"
     bl_label = "STORM Rig Adapter"
-    bl_description = "Adapt STORM Rig for animation"
+    bl_description = "Generate a STORM rig and automatically transfer existing source animation"
     bl_options = {"UNDO"}
 
-    #@classmethod
-    # def poll(cls, context):
-    #     return True
-
     def execute(self, context):
-        context.scene.col_prop.collections = bpy.data.objects[context.scene.byanon_active_storm_armature.name].users_collection[0].name
-        context.scene.col_prop.armatures = context.scene.byanon_active_storm_armature.name
-        context.view_layer.objects.active = bpy.data.objects[context.scene.byanon_active_storm_armature.name]
-        if context.active_object.name.startswith("1"):
-            context.active_object["is_storm1"] = True
-        else:
-            context.active_object["is_storm1"] = False
+        scene = context.scene
+        source = bpy.data.objects[scene.byanon_active_storm_armature.name]
+        if source.animation_data and source.animation_data.use_tweak_mode:
+            self.report({"ERROR"}, "Exit NLA Tweak Mode before generating the rig.")
+            return {"CANCELLED"}
+
+        scene.col_prop.collections = source.users_collection[0].name
+        scene.col_prop.armatures = scene.byanon_active_storm_armature.name
+        context.view_layer.objects.active = source
+        source["is_storm1"] = source.name.startswith("1")
+        # Keep the action assigned during any importer-driven bone renames.
         bpy.ops.object.remove_char_code()
-        old_obj = bpy.data.objects[context.scene.byanon_active_storm_armature.name]
-        old_obj.select_set(True)
-        context.view_layer.objects.active = old_obj
+        source = bpy.data.objects[scene.byanon_active_storm_armature.name]
+        with rest_for_generation(context, source) as animated, visible_source(context, source):
+            if "FINISHED" not in self._generate(context, source):
+                return {"CANCELLED"}
+
+        if animated:
+            # The transfer operator attaches the source after baking.
+            mode(mode="OBJECT")
+            rig = bpy.data.objects[scene.byanon_active_storm_rig.name]
+            context.view_layer.objects.active = rig
+            rig.select_set(True)
+            return bpy.ops.byanon.storm_rig_transfer()
+
+        return self._attach_static(context, source)
+
+    def _generate(self, context, source):
+        source.select_set(True)
+        context.view_layer.objects.active = source
         bpy.ops.object.mode_set(mode="POSE")
-        for bone in context.active_object.pose.bones:
+        for bone in source.pose.bones:
             set_pose_bone_selected(bone, True)
         bpy.ops.transform.bbone_resize(value=(.01, .01, .01))
-        for bone in context.active_object.pose.bones:
+        for bone in source.pose.bones:
             set_pose_bone_selected(bone, False)
-        mode(mode='EDIT')
-        for bone in context.active_object.data.edit_bones:
+        mode(mode="EDIT")
+        for bone in source.data.edit_bones:
             bone.length = 0.001
-        bpy.ops.object.mode_set(mode="OBJECT")
+        mode(mode="OBJECT")
 
-        
         context.view_layer.objects.active = None
         if bpy.app.version[0] > 3:
-            armature = bpy.data.objects[context.scene.byanon_active_storm_armature.name].data
+            armature = source.data
             if armature.collections_all.get("STORM") is None:
                 armature.collections.new("STORM")
-            for bone in bpy.data.objects[context.scene.byanon_active_storm_armature.name].pose.bones:
+            for bone in source.pose.bones:
                 armature.collections_all["STORM"].assign(bone)
         for obj in context.view_layer.objects:
             obj.select_set(False)  # Deselect each object
-        # for bone in ["l hand", "r hand", "l foot", "r foot"]:
-        new_object = bpy.data.objects[context.scene.byanon_active_storm_armature.name].copy()
+        new_object = copy_for_generation(source)
         new_object.name = context.scene.byanon_active_storm_armature.name + "_RIG"
         context.collection.objects.link(new_object)
         new_armature = new_object.data.id_data.copy()
         new_armature.name = new_object.name
         new_object.data = new_armature
         new_armature.display_type = 'OCTAHEDRAL'
-        new_object.select_set(True)
-        context.view_layer.objects.active = new_object
-        bpy.ops.object.mode_set(mode='EDIT', toggle=False)
-        PATH = Path(__file__).parent
-        ParentDict = os.path.join(PATH, 'ParentDict.json')
-        bpy.ops.byanon.storm_rig_generator()
-        # return {"FINISHED"}
-        bpy.data.objects.remove(new_object)
-        bpy.data.armatures.remove(new_armature)
+        try:
+            _show_generation_bones(new_object)
+            new_object.select_set(True)
+            context.view_layer.objects.active = new_object
+            bpy.ops.object.mode_set(mode='EDIT', toggle=False)
+            return bpy.ops.byanon.storm_rig_generator()
+        finally:
+            if context.object == new_object and new_object.mode != 'OBJECT' and mode.poll():
+                mode(mode='OBJECT')
+            bpy.data.objects.remove(new_object)
+            bpy.data.armatures.remove(new_armature)
 
-        new_object = bpy.data.objects[context.scene.byanon_active_storm_armature.name].copy()
+    def _attach_static(self, context, source):
+        """Keep the existing attachment and final Pose mode for static imports."""
+        new_object = source.copy()
         context.collection.objects.link(new_object)
-        new_armature = new_object.data.id_data.copy()
-        new_object.data = new_armature 
-        # for bone in new_object.pose.bones:
-        #     bone.name += ".001"
-        # new_object.select_set(True)
-        # bpy.ops.object.join()
-        
+        new_armature = new_object.data.copy()
+        new_object.data = new_armature
         bpy.data.armatures.remove(new_armature)
-        bpy.ops.byanon.storm_rig_bonemerge()
-        bones = context.scene.byanon_active_storm_rig.bones
-        edit_bones = context.scene.byanon_active_storm_rig.edit_bones
+        result = bpy.ops.byanon.storm_rig_bonemerge()
         bpy.ops.object.mode_set(mode="EDIT", toggle=False)
-        # for bone in bones:
-        #     extras = False
-        #     if bpy.app.version[0] > 3:
-        #         if "Extras" in bone.collections:
-        #             extras = True
-        #     else:
-        #         extras = bone.layers[24]
-        #     if extras:
-        #         if ".L" in bone.name or "left" in bone.name:
-        #             if bones.get("l " + bone.parent.name.removesuffix(".L").removeprefix("DEF-").removeprefix("ORG-") +".001"):
-        #                 edit_bones[bone.name].parent = edit_bones["l " + bone.parent.name.removesuffix(".L").removeprefix("DEF-").removeprefix("ORG-") +".001"]
-        #         elif ".R" in bone.name or "right" in bone.name:
-        #             if bones.get("r " + bone.parent.name.removesuffix(".R").removeprefix("DEF-").removeprefix("ORG-") +".001"):
-        #                 edit_bones[bone.name].parent = edit_bones["r " + bone.parent.name.removesuffix(".R").removeprefix("DEF-").removeprefix("ORG-") +".001"]
-        #         else:
-        #             if bones.get(bone.parent.name.removeprefix("DEF-").removeprefix("ORG-") +".001"):
-        #                 edit_bones[bone.name].parent = edit_bones[bone.parent.name.removeprefix("DEF-").removeprefix("ORG-") +".001"]
-        #context.active_object.data.edit_bones["l forearm"].parent.tail = context.active_object.data.edit_bones["l forearm"].head
-        bpy.ops.object.mode_set(mode="POSE",toggle=False)
-        return {"FINISHED"}
+        bpy.ops.object.mode_set(mode="POSE", toggle=False)
+        return result
+
 
 class STORM_Rig_Generator(bpy.types.Operator):
     bl_idname = "byanon.storm_rig_generator"
@@ -256,7 +344,7 @@ class STORM_Rig_Generator(bpy.types.Operator):
         bpy.ops.bfl_byanon.init()
 
         bpy.ops.object.mode_set(mode="POSE")
-        context.scene.rigiall_props.fix_symmetry = False
+        context.scene.rigiall_props_byanon.fix_symmetry = False
 
         ###############################
         # FIX SYMMETRY
@@ -492,7 +580,6 @@ class STORM_Rig_Generator(bpy.types.Operator):
         set_pose_bone_selected(pose_bones["spine"], True)
         set_pose_bone_selected(pose_bones["spine1"], True)
 
-        print(context.selected_pose_bones)
         bpy.ops.bfl_byanon.makespine()
         bpy.ops.object.mode_set(mode="EDIT")
 
@@ -641,9 +728,10 @@ class STORM_Rig_Generator(bpy.types.Operator):
         bpy.ops.bfl_byanon.makeshoulder(isLeft=False)
         bones.active = None
         set_pose_bone_selected(pose_bones["clavicle.R"], False)
-        new_obj = bpy.data.objects[context.scene.byanon_active_storm_armature.name].copy()
+        new_obj = copy_for_generation(bpy.data.objects[context.scene.byanon_active_storm_armature.name])
         new_armature = new_obj.data.copy()
         new_obj.data = new_armature
+        _show_generation_bones(new_obj)
         context.scene.rigiall_props_byanon.parasite = new_obj
         context.scene.rigiall_props_byanon.host = context.active_object
         context.scene.collection.objects.link(new_obj)
@@ -653,8 +741,10 @@ class STORM_Rig_Generator(bpy.types.Operator):
             elif bone.name.endswith(".R"):
                 bone.name = "r "+bone.name.removesuffix(".R")
         bpy.ops.bfl_byanon.merge()
+        # Only non-members get renamed, so this snapshot stays valid.
+        underlying = {b.name for b in bones.id_data.collections_all["underlying"].bones}
         for bone in bones:
-            if bone.name not in bone.id_data.collections_all["underlying"].bones:
+            if bone.name not in underlying:
                 if bone.name.startswith("l "):
                     bone.name = bone.name.removeprefix("l ")+".L"
                 elif bone.name.startswith("!l "):
@@ -674,158 +764,19 @@ class STORM_Rig_Generator(bpy.types.Operator):
         edit_bones["MCH-!thigh_tweak.L"].parent = edit_bones["ORG-!thigh.L"]
         edit_bones["MCH-!thigh_tweak.R"].parent = edit_bones["ORG-!thigh.R"]
 
-        lst = ["arm"]
-        if bones.get("ORG-!sleeve bone01.L"):
-            lst.append("sleeve")
-        for bone in lst:
-            for i in range(2,7):
-                edit_bones[f"ORG-!{bone} bone0{i}.L"].align_orientation(edit_bones["ORG-!hand.L"])
-                edit_bones[f"!{bone} bone0{i}.L"].align_orientation(edit_bones["ORG-!hand.L"])
-
-                edit_bones[f"ORG-!{bone} bone0{i}.R"].align_orientation(edit_bones["ORG-!hand.R"])
-                edit_bones[f"!{bone} bone0{i}.R"].align_orientation(edit_bones["ORG-!hand.R"])
-        for i in range(1,3):
-            edit_bones[f"ORG-!foot bone0{i}.L"].align_orientation(edit_bones["ORG-!calf.L"])
-            edit_bones[f"!foot bone0{i}.L"].align_orientation(edit_bones["ORG-!calf.L"])
-
-            edit_bones[f"ORG-!foot bone0{i}.R"].align_orientation(edit_bones["ORG-!calf.R"])
-            edit_bones[f"!foot bone0{i}.R"].align_orientation(edit_bones["ORG-!calf.R"])
-        for i in range(3,6):
-            edit_bones[f"ORG-!foot bone0{i}.L"].align_orientation(edit_bones["ORG-!foot.L"])
-            edit_bones[f"!foot bone0{i}.L"].align_orientation(edit_bones["ORG-!foot.L"])
-
-            edit_bones[f"ORG-!foot bone0{i}.R"].align_orientation(edit_bones["ORG-!foot.R"])
-            edit_bones[f"!foot bone0{i}.R"].align_orientation(edit_bones["ORG-!foot.R"])
+        arm_groups = ("arm", "sleeve") if bones.get("ORG-!sleeve bone01.L") else ("arm",)
+        align_twists(edit_bones, arm_groups)
         bpy.ops.bfl_byanon.tweakarmature()
         mode(mode="POSE")
-        pose_bones[f"ORG-!arm bone01.L"].constraints.remove(pose_bones[f"ORG-!arm bone01.L"].constraints["Copy Transforms"])
-        pose_bones[f"ORG-!arm bone01.R"].constraints.remove(pose_bones[f"ORG-!arm bone01.R"].constraints["Copy Transforms"])
-        # ARMS
-        for bone in lst:
-            for i in range (2,4):
-                pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints.remove(pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints["Copy Transforms"])
-                const = pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints.new('COPY_ROTATION')
-                const.target = context.active_object
-                const.subtarget = "ORG-!forearm.L"
-                # const.use_x = False
-                # const.use_z = False
-                # const.euler_order = 'XZY'
-                match i:
-                    case 2:
-                        const.influence = 0.5
-                    case 3:
-                        const.influence = 0.75
-                const = pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints.new('DAMPED_TRACK')
-                const.target = context.active_object
-                const.subtarget = "DEF-!forearm.L"
-                pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints.remove(pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints["Copy Transforms"])
-                const = pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints.new('COPY_ROTATION')
-                const.target = context.active_object
-                const.subtarget = "ORG-!forearm.R"
-                match i:
-                    case 2:
-                        const.influence = 0.5
-                    case 3:
-                        const.influence = 0.75
-                const = pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints.new('DAMPED_TRACK')
-                const.target = context.active_object
-                const.subtarget = "DEF-!forearm.R"
-            for i in range (4,7):
-                pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints.remove(pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints["Copy Transforms"])
-                const = pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints.new('COPY_ROTATION')
-                const.target = context.active_object
-                const.subtarget = "ORG-!hand.L"
-                match i:
-                    case 4:
-                        const.influence = 0.25
-                    case 5:
-                        const.influence = 0.5
-                    case 6:
-                        const.influence = 0.75
-                const = pose_bones[f"ORG-!{bone} bone0{i}.L"].constraints.new('DAMPED_TRACK')
-                const.target = context.active_object
-                const.subtarget = "DEF-!hand.L"
-                pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints.remove(pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints["Copy Transforms"])
-                const = pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints.new('COPY_ROTATION')
-                const.target = context.active_object
-                const.subtarget = "ORG-!hand.R"
-                match i:
-                    case 4:
-                        const.influence = 0.25
-                    case 5:
-                        const.influence = 0.5
-                    case 6:
-                        const.influence = 0.75
-                const = pose_bones[f"ORG-!{bone} bone0{i}.R"].constraints.new('DAMPED_TRACK')
-                const.target = context.active_object
-                const.subtarget = "DEF-!hand.R"
-
-
-        # LEGS
-        for i in range (1,3):
-            pose_bones[f"ORG-!foot bone0{i}.L"].constraints.remove(pose_bones[f"ORG-!foot bone0{i}.L"].constraints["Copy Transforms"])
-            const = pose_bones[f"ORG-!foot bone0{i}.L"].constraints.new('COPY_ROTATION')
-            const.target = context.active_object
-            const.subtarget = "ORG-!calf.L"
-            # const.use_x = False
-            # const.use_z = False
-            # const.euler_order = 'XZY'
-            match i:
-                case 1:
-                    const.influence = 0.5
-                case 2:
-                    const.influence = 0.75
-            const = pose_bones[f"ORG-!foot bone0{i}.L"].constraints.new('DAMPED_TRACK')
-            const.target = context.active_object
-            const.subtarget = "DEF-!calf.L"
-            pose_bones[f"ORG-!foot bone0{i}.R"].constraints.remove(pose_bones[f"ORG-!foot bone0{i}.R"].constraints["Copy Transforms"])
-            const = pose_bones[f"ORG-!foot bone0{i}.R"].constraints.new('COPY_ROTATION')
-            const.target = context.active_object
-            const.subtarget = "ORG-!calf.R"
-            match i:
-                case 1:
-                    const.influence = 0.5
-                case 2:
-                    const.influence = 0.75
-            const = pose_bones[f"ORG-!foot bone0{i}.R"].constraints.new('DAMPED_TRACK')
-            const.target = context.active_object
-            const.subtarget = "DEF-!calf.R"
-        for i in range (3,6):
-            pose_bones[f"ORG-!foot bone0{i}.L"].constraints.remove(pose_bones[f"ORG-!foot bone0{i}.L"].constraints["Copy Transforms"])
-            const = pose_bones[f"ORG-!foot bone0{i}.L"].constraints.new('COPY_ROTATION')
-            const.target = context.active_object
-            const.subtarget = "ORG-!foot.L"
-            const.use_x = False
-            const.use_y = False
-            match i:
-                case 3:
-                    const.influence = 0.25
-                case 4:
-                    const.influence = 0.5
-                case 5:
-                    const.influence = 0.75
-            
-            pose_bones[f"ORG-!foot bone0{i}.R"].constraints.remove(pose_bones[f"ORG-!foot bone0{i}.R"].constraints["Copy Transforms"])
-            const = pose_bones[f"ORG-!foot bone0{i}.R"].constraints.new('COPY_ROTATION')
-            const.target = context.active_object
-            const.subtarget = "ORG-!foot.R"
-            const.use_x = False
-            const.use_y = False
-            match i:
-                case 3:
-                    const.influence = 0.25
-                case 4:
-                    const.influence = 0.5
-                case 5:
-                    const.influence = 0.75
         obj_rigify = context.active_object
+        configure_twists(obj_rigify, arm_groups)
         mode(mode="OBJECT")
         context.active_object.select_set(False)
         context.view_layer.objects.active = obj
         context.active_object.select_set(True)
         # mode(mode="OBJECT")
 
-        # bpy.context.scene.rigiall_props.ik_fingers = True
+        # bpy.context.scene.rigiall_props_byanon.ik_fingers = True
         if context.scene.byanon_physics_toggle:
             for cr_object in context.view_layer.objects:
                 if "_CR." in cr_object.name and not cr_object.name.startswith("RIG"):
@@ -866,9 +817,7 @@ class STORM_Rig_Generator(bpy.types.Operator):
 
 
         bpy.ops.object.mode_set(mode="EDIT")
-        for bone in bones:
-            if not (bool(bones.get(bone.name.replace("!", ""))) or "Extras" in bone.collections):
-                bone.name = bone.name.replace("!", "")
+        _strip_bone_markers(bones)
         length = edit_bones["foot_ik.L"].length
         edit_bones["foot_ik.L"].tail.x =  edit_bones["foot_ik.L"].head.x
         edit_bones["foot_ik.L"].length = length
@@ -922,185 +871,16 @@ class STORM_Rig_Generator(bpy.types.Operator):
         edit_bones["MCH-heel_roll1.R"].roll = ang
         edit_bones["foot_tweak.R"].roll = ang
 
-        ik_str_thigh = edit_bones.new("IK-STR-thigh.L")
-        ik_str_thigh.head = edit_bones["thigh_ik.L"].head
-        ik_str_thigh.tail = edit_bones["foot_ik.L"].head
-        ik_str_thigh.parent = edit_bones["MCH-thigh_parent.L"]
-        bpy.ops.object.mode_set(mode='POSE')
-        bones.id_data.collections_all["MCH"].assign(bones["IK-STR-thigh.L"])
-        constraints = pose_bones["IK-STR-thigh.L"].constraints
-        const = constraints.new('STRETCH_TO')
-        const.target = context.active_object
-        const.subtarget = "MCH-thigh_ik_target.L"
-        
-        const = pose_bones["MCH-calf_ik.L"].constraints["IK"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-thigh.L"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
+        create_stretch_bones(edit_bones)
+        mode(mode="POSE")
+        configure_stretch(obj_rigify)
+        mode(mode="EDIT")
 
-        const = pose_bones["MCH-calf_ik.L"].constraints["IK.001"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-thigh.L"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
-
-        bpy.ops.object.mode_set(mode="EDIT")
-        # Right side
-        ik_str_thigh = edit_bones.new("IK-STR-thigh.R")
-        ik_str_thigh.head = edit_bones["thigh_ik.R"].head
-        ik_str_thigh.tail = edit_bones["foot_ik.R"].head
-        ik_str_thigh.parent = edit_bones["MCH-thigh_parent.R"]
-        bpy.ops.object.mode_set(mode='POSE')
-        bones.id_data.collections_all["MCH"].assign(bones["IK-STR-thigh.R"])
-        constraints = pose_bones["IK-STR-thigh.R"].constraints
-        const = constraints.new('STRETCH_TO')
-        const.target = context.active_object
-        const.subtarget = "MCH-thigh_ik_target.R"
-        
-        const = pose_bones["MCH-calf_ik.R"].constraints["IK"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-thigh.R"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
-
-        const = pose_bones["MCH-calf_ik.R"].constraints["IK.001"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-thigh.R"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
-        bpy.ops.object.mode_set(mode="EDIT")
-
-        ik_str_upperarm = edit_bones.new("IK-STR-upperarm.L")
-        ik_str_upperarm.head = edit_bones["upperarm_ik.L"].head
-        ik_str_upperarm.tail = edit_bones["hand_ik.L"].head
-        ik_str_upperarm.parent = edit_bones["MCH-upperarm_parent.L"]
-        bpy.ops.object.mode_set(mode='POSE')
-        bones.id_data.collections_all["MCH"].assign(bones["IK-STR-upperarm.L"])
-        constraints = pose_bones["IK-STR-upperarm.L"].constraints
-        const = constraints.new('STRETCH_TO')
-        const.target = context.active_object
-        const.subtarget = "MCH-upperarm_ik_target.L"
-        
-        const = pose_bones["MCH-forearm_ik.L"].constraints["IK"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-upperarm.L"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
-        
-        const = pose_bones["MCH-forearm_ik.L"].constraints["IK.001"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-upperarm.L"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
-        
-        # Right side
-        bpy.ops.object.mode_set(mode="EDIT")
-
-        ik_str_upperarm = edit_bones.new("IK-STR-upperarm.R")
-        ik_str_upperarm.head = edit_bones["upperarm_ik.R"].head
-        ik_str_upperarm.tail = edit_bones["hand_ik.R"].head
-        ik_str_upperarm.parent = edit_bones["MCH-upperarm_parent.R"]
-        bpy.ops.object.mode_set(mode='POSE')
-        bones.id_data.collections_all["MCH"].assign(bones["IK-STR-upperarm.R"])
-        constraints = pose_bones["IK-STR-upperarm.R"].constraints
-        const = constraints.new('STRETCH_TO')
-        const.target = context.active_object
-        const.subtarget = "MCH-upperarm_ik_target.R"
-        
-        const = pose_bones["MCH-forearm_ik.R"].constraints["IK"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-upperarm.R"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
-        const = pose_bones["MCH-forearm_ik.R"].constraints["IK.001"]
-        driver = const.driver_add("use_stretch").driver
-        driver.type = 'SCRIPTED'
-        driver.expression = "distance>1.001"
-        var = driver.variables.new()
-        var.name = "distance"
-        var.type = 'TRANSFORMS'
-        var.targets[0].id = context.active_object
-        var.targets[0].bone_target = "IK-STR-upperarm.R"
-        var.targets[0].transform_type = 'SCALE_Y'
-        var.targets[0].transform_space = 'WORLD_SPACE'
-        bpy.ops.object.mode_set(mode="EDIT")
-
-        for bone in bones:
-            if ("DEF" not in bone.name and "ORG" not in bone.name and (" bone" in bone.name)) and "underlying" not in bone.collections:
-                edit_bones[bone.name].parent = edit_bones.get(bone.name.replace("!", "ORG-"))
-        for bone in bones:
-            if ("ORG" in bone.name and (" bone" in bone.name)) and "underlying" not in bone.collections:
-                edit_bones[bone.name].parent = edit_bones.get( "DEF-"+bone.parent.name.removeprefix("ORG-!").removeprefix("ORG-"))
-        for bone in bones:
-            if (edit_bones.get(bone.name.removeprefix("l ")+"_tweak.L")) and "underlying" in bone.collections:
-                edit_bones[bone.name].parent = edit_bones.get(bone.name.removeprefix("l ")+"_tweak.L")
-            elif (edit_bones.get(bone.name.removeprefix("r ")+"_tweak.R")) and "underlying" in bone.collections:
-                edit_bones[bone.name].parent = edit_bones.get(bone.name.removeprefix("r ")+"_tweak.R")
-        for bone in bones:
-            if (edit_bones.get("!"+bone.name.removeprefix("l ")+".L")) and "underlying" in bone.collections:
-                edit_bones[bone.name].parent = edit_bones.get("!"+bone.name.removeprefix("l ")+".L")
-            elif (edit_bones.get("!"+bone.name.removeprefix("r ")+".R")) and "underlying" in bone.collections:
-                edit_bones[bone.name].parent = edit_bones.get("!"+bone.name.removeprefix("r ")+".R")
-        for bone in bones:
-            if ("MCH" not in bone.name):
-                print("bone_to_remove_connect: ", bone.name)
-                edit_bones[bone.name].use_connect = False
-        for bone in bones:
-            if bone.name.startswith("ORG-") and pose_bones[bone.name].constraints.get("Copy Transforms"):
-                if pose_bones[bone.name].constraints["Copy Transforms"].subtarget == bone.name.replace("ORG-", "!"):
-                    pose_bones[bone.name].constraints.remove(pose_bones[bone.name].constraints["Copy Transforms"])
-        bpy.ops.object.mode_set(mode="POSE")
+        _reparent_generated_bones(obj_rigify)
+        mode(mode="POSE")
         for bone in pose_bones:
-            bone.lock_scale[0] = False
-            bone.lock_scale[1] = False
-            bone.lock_scale[2] = False
-            
-            bone.lock_location[0] = False
-            bone.lock_location[1] = False
-            bone.lock_location[2] = False
+            bone.lock_scale = (False, False, False)
+            bone.lock_location = (False, False, False)
         pose_bones["MCH-calf_ik.L"].lock_ik_y = False
         pose_bones["MCH-calf_ik.R"].lock_ik_y = False
 
@@ -1114,21 +894,8 @@ class STORM_Rig_Generator(bpy.types.Operator):
 
         bpy.data.objects[context.scene.byanon_active_storm_rig.name]["is_storm1"] = bpy.data.objects[context.scene.byanon_active_storm_armature.name]["is_storm1"]
         
-        for drv in (obj_rigify.animation_data.drivers if obj_rigify.animation_data else ()):
-            for val in drv.driver.variables:
-                for target in val.targets:
-                    target.data_path = target.data_path.replace("!", "")
-            drv.data_path = drv.data_path.replace("!", "")
-        for drv in (obj_rigify.data.animation_data.drivers if obj_rigify.data.animation_data else ()):
-            for val in drv.driver.variables:
-                for target in val.targets:
-                    target.data_path = target.data_path.replace("!", "")
-            drv.data_path = drv.data_path.replace("!", "")
-        
-        # Name of the script text block inside your .blend
-        # target_name = "your_rigify_script.py"
+        _strip_driver_markers(obj_rigify)
 
-        # Get the text block
         text_block = obj.data.rigify_rig_ui
 
         if text_block:
@@ -1149,479 +916,9 @@ class STORM_Rig_Generator(bpy.types.Operator):
         else:
             print(f"âš ï¸ Text block '{obj.data.rigify_rig_ui}' not found.")
 
-        ###############################
-        # FINGERS
-        ###############################
-        # for i in range(5):
-        #         name = f"ORG-finger{i}2.L"
-        #         bone = pose_bones.get(name)
-        #         if bone:
-        #             bone.constraints["FingerIK"].use_rotation = True
-        #             bone.ik_stiffness_x = 0.99
-        #             name = f"ORG-finger{i}2.R"
-        #             bone = pose_bones.get(name)
-        #             bone.constraints["FingerIK"].use_rotation = True
-        #             bone.ik_stiffness_x = 0.99
 
-        for i in range(5):
-            name = f"finger{i}_ik.L"
-            bone = pose_bones.get(name)
-            bone.lock_rotation_w = False
-            bone.lock_rotation[0] = False
-            bone.lock_rotation[1] = False
-            bone.lock_rotation[2] = False
+        build_fingers(context)
 
-            name = f"finger{i}_ik.R"
-            bone = pose_bones.get(name)
-            bone.lock_rotation_w = False
-            bone.lock_rotation[0] = False
-            bone.lock_rotation[1] = False
-            bone.lock_rotation[2] = False
-
-        pose_bones["MCH-finger0_ik.parent.L"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.L"
-        pose_bones["MCH-finger1_ik.parent.L"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.L"
-        pose_bones["MCH-finger2_ik.parent.L"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.L"
-        pose_bones["MCH-finger3_ik.parent.L"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.L"
-        pose_bones["MCH-finger4_ik.parent.L"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.L"
-        
-        mode(mode='EDIT')
-        for bone in edit_bones:
-            if bone.select_head or bone.select_tail or bone.select:
-                bone.select = False
-                bone.select_head = False
-                bone.select_tail = False
-        for i in range(0, 5):
-            finger = f"finger{i}"
-            edit_bones[f"ORG-{finger}.L"].select_tail=True
-            edit_bones.active = edit_bones[f"ORG-{finger}.L"]
-            context.active_object.data.collections_all["ORG"].is_visible = True
-            bpy.ops.armature.extrude_move(
-                ARMATURE_OT_extrude={"forked": False},
-                TRANSFORM_OT_translate={
-                    "value": (0, 0, -.05),   
-                    "orient_type": 'NORMAL',
-                }
-            )
-            edit_bones[f"ORG-{finger}.L"].select_tail=False
-            edit_bones[f"ORG-{finger}.L.001"].select_tail=True
-            edit_bones.active = edit_bones[f"ORG-{finger}.L.001"]
-            bpy.ops.armature.extrude_move(
-                ARMATURE_OT_extrude={"forked": False},
-                TRANSFORM_OT_translate={
-                    "value": (0, .025, 0),   
-                    "orient_type": 'NORMAL',
-                }
-            )
-            edit_bones[f"ORG-{finger}.L.002"].name = f"{finger}_ik_pole.L"
-            edit_bones[f"ORG-{finger}.L.001"].name = f"VIS_{finger}_ik_pole.L"
-            edit_bones[f"VIS_{finger}_ik_pole.L"].hide_select = True
-
-            edit_bones[f"{finger}_ik_pole.L"].use_connect = False
-            edit_bones[f"VIS_{finger}_ik_pole.L"].use_connect = False
-
-            # tail = edit_bones[f"VIS_{finger}_ik_pole.L"].head.copy()
-            # head = edit_bones[f"VIS_{finger}_ik_pole.L"].tail.copy()
-            # edit_bones[f"VIS_{finger}_ik_pole.L"].head = head
-            # edit_bones[f"VIS_{finger}_ik_pole.L"].tail = tail
-            # print(edit_bones[f"VIS_{finger}_ik_pole.L"].head, edit_bones[f"VIS_{finger}_ik_pole.L"].tail)
-            context.active_object.data.collections_all["ORG"].is_visible = False
-
-            copy_bone_props(f"IK2-DT-{finger}2.L", edit_bones[f"{finger}_ik.L"], parent=f"{finger}_ik.L")
-            copy_bone_props(f"{finger}_STR.L", edit_bones[f"{finger}_master.L"], parent="ORG-hand.L")
-            copy_bone_props(f"IK2-ROT-{finger}2.L", edit_bones[f"{finger}_ik.L"], parent=f"IK2-DT-{finger}2.L")
-
-            copy_bone_props(f"IK1_{finger}.L", edit_bones[f"ORG-{finger}.L"], parent="ORG-hand.L")
-            copy_bone_props(f"IK1_{finger}1.L", edit_bones[f"ORG-{finger}1.L"], parent=f"IK1_{finger}.L")
-            copy_bone_props(f"IK1_{finger}2.L", edit_bones[f"ORG-{finger}2.L"], parent=f"IK1_{finger}1.L")
-            copy_bone_props(f"IK2_{finger}.L", edit_bones[f"ORG-{finger}.L"], parent="ORG-hand.L")
-            copy_bone_props(f"IK2_{finger}1.L", edit_bones[f"ORG-{finger}1.L"], parent=f"IK2_{finger}.L")
-            copy_bone_props(f"IK2_{finger}2.L", edit_bones[f"ORG-{finger}2.L"], parent=f"IK2-ROT-{finger}2.L")
-
-            for bone in edit_bones:
-                bone.select_head = False
-                bone.select_tail = False
-                bone.select = False
-            edit_bones[f"{finger}_STR.L"].tail = edit_bones[f"{finger}2.L"].tail
-            edit_bones[f"IK2_{finger}1.L"].select_head = True
-            edit_bones[f"IK1_{finger}2.L"].select_head = True
-            if finger != "finger0":
-                bpy.ops.transform.translate(value=(0, 0, -0.00009), orient_type='NORMAL')
-            edit_bones[f"IK2_{finger}1.L"].select_head = False
-            edit_bones[f"IK1_{finger}2.L"].select_head = False
-            edit_bones[f"{finger}_ik_pole.L"].parent = edit_bones[f"{finger}_STR.L"]
-            edit_bones[f"{finger}_ik_pole.L"].inherit_scale = 'NONE'
-            mode(mode="POSE")
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2-DT-{finger}2.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2-ROT-{finger}2.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK1_{finger}.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK1_{finger}1.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK1_{finger}2.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2_{finger}.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2_{finger}1.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2_{finger}2.L"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"{finger}_STR.L"])
-            context.active_object.data.collections_all["ORG"].unassign(bones[f"VIS_{finger}_ik_pole.L"])
-            context.active_object.data.collections_all["ORG"].unassign(bones[f"{finger}_ik_pole.L"])
-
-            context.active_object.data.collections_all["Fingers"].assign(bones[f"{finger}_ik_pole.L"])
-            context.active_object.data.collections_all["Fingers"].assign(bones[f"VIS_{finger}_ik_pole.L"])
-
-            bone = pose_bones[f"{finger}_ik_pole.L"]
-            name = context.active_object.name
-            bone.custom_shape = bpy.data.objects.get(f"WGT-{context.active_object.name}_RIG_!thigh_ik_target.L")
-            bone.custom_shape_scale_xyz[0] = 0.5
-            bone.custom_shape_scale_xyz[1] = 0.5
-            bone.custom_shape_scale_xyz[2] = 0.5
-
-            bone = pose_bones[f"VIS_{finger}_ik_pole.L"]
-            bone.custom_shape = bpy.data.objects.get(f"WGT-{context.active_object.name}_RIG_VIS_!thigh_ik_pole.L")
-            
-            constraints = pose_bones[f"IK1_{finger}2.L"].constraints
-            const = constraints.new('IK')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik.L"
-            const.pole_target = context.active_object
-            const.pole_subtarget = f"{finger}_ik_pole.L"
-            const.pole_angle = -math.radians(90)
-            const.chain_count = 3
-            const.use_stretch = False
-
-            const = pose_bones[f"IK2-DT-{finger}2.L"].constraints.new('TRACK_TO')
-            const.target = context.active_object
-            const.subtarget = f"IK1_{finger}2.L"
-            const.track_axis = 'TRACK_NEGATIVE_Y'
-            const.use_target_z = True
-            const.up_axis = 'UP_Z'
-
-            const = pose_bones[f"IK2-ROT-{finger}2.L"].constraints.new('COPY_ROTATION')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik.L"
-            const.mix_mode = 'BEFORE'
-            const.target_space = 'LOCAL'
-            const.owner_space = 'LOCAL'
-
-            constraints = pose_bones[f"IK2_{finger}1.L"].constraints
-            const = constraints.new('IK')
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}2.L"
-            const.pole_target = context.active_object
-            const.pole_subtarget = f"{finger}_ik_pole.L"
-            const.pole_angle = -math.radians(90)
-            const.chain_count = 2
-            const.use_stretch = False
-            
-
-            constraints = pose_bones[f"{finger}_STR.L"].constraints
-            const = constraints.new('STRETCH_TO')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik.L"
-            const.use_bulge_min = True
-            const.use_bulge_max = True
-
-            const = constraints.new('LIMIT_SCALE')
-            const.use_max_y = True
-            const.max_y = 1.0
-            const.use_transform_limit = True
-
-            constraints = pose_bones[f"VIS_{finger}_ik_pole.L"].constraints
-            const = constraints.new('STRETCH_TO')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik_pole.L"
-            const.use_bulge_min = True
-            const.use_bulge_max = True
-
-            const = pose_bones[f"ORG-{finger}.L"].constraints.new("COPY_TRANSFORMS")
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}.L"
-            driver = const.driver_add("influence").driver
-            driver.type = 'SCRIPTED'
-            driver.expression = "ik"
-            var = driver.variables.new()
-            var.name = "ik"
-            var.type = "SINGLE_PROP"
-            var.targets[0].id_type = "OBJECT"
-            var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-            var.targets[0].data_path = f'pose.bones["{finger}_ik.L"]["FK_IK"]'
-
-            const = pose_bones[f"ORG-{finger}1.L"].constraints.new("COPY_TRANSFORMS")
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}1.L"
-            driver = const.driver_add("influence").driver
-            driver.type = 'SCRIPTED'
-            driver.expression = "ik"
-            var = driver.variables.new()
-            var.name = "ik"
-            var.type = "SINGLE_PROP"
-            var.targets[0].id_type = "OBJECT"
-            var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-            var.targets[0].data_path = f'pose.bones["{finger}_ik.L"]["FK_IK"]'
-
-            const = pose_bones[f"ORG-{finger}2.L"].constraints.new("COPY_TRANSFORMS")
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}2.L"
-            driver = const.driver_add("influence").driver
-            driver.type = 'SCRIPTED'
-            driver.expression = "ik"
-            var = driver.variables.new()
-            var.name = "ik"
-            var.type = "SINGLE_PROP"
-            var.targets[0].id_type = "OBJECT"
-            var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-            var.targets[0].data_path = f'pose.bones["{finger}_ik.L"]["FK_IK"]'
-            pose_bones[f"ORG-{finger}2.L"].constraints.remove(pose_bones[f"ORG-{finger}2.L"].constraints["FingerIK"])
-
-            mode(mode="EDIT")
-
-        # RIGHT SIDE
-
-        pose_bones["MCH-finger0_ik.parent.R"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.R"
-        pose_bones["MCH-finger1_ik.parent.R"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.R"
-        pose_bones["MCH-finger2_ik.parent.R"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.R"
-        pose_bones["MCH-finger3_ik.parent.R"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.R"
-        pose_bones["MCH-finger4_ik.parent.R"].constraints["SWITCH_PARENT"].targets[0].subtarget="MCH-upperarm_ik_target.R"
-        
-        mode(mode='EDIT')
-        for bone in edit_bones:
-            if bone.select_head or bone.select_tail or bone.select:
-                bone.select = False
-                bone.select_head = False
-                bone.select_tail = False
-        for i in range(0, 5):
-            finger = f"finger{i}"
-            edit_bones[f"ORG-{finger}.R"].select_tail=True
-            edit_bones.active = edit_bones[f"ORG-{finger}.R"]
-            context.active_object.data.collections_all["ORG"].is_visible = True
-            bpy.ops.armature.extrude_move(
-                ARMATURE_OT_extrude={"forked": False},
-                TRANSFORM_OT_translate={
-                    "value": (0, 0, -.05),   
-                    "orient_type": 'NORMAL',
-                }
-            )
-            edit_bones[f"ORG-{finger}.R"].select_tail=False
-            edit_bones[f"ORG-{finger}.R.001"].select_tail=True
-            edit_bones.active = edit_bones[f"ORG-{finger}.R.001"]
-            bpy.ops.armature.extrude_move(
-                ARMATURE_OT_extrude={"forked": False},
-                TRANSFORM_OT_translate={
-                    "value": (0, .025, 0),   
-                    "orient_type": 'NORMAL',
-                }
-            )
-            edit_bones[f"ORG-{finger}.R.002"].name = f"{finger}_ik_pole.R"
-            edit_bones[f"ORG-{finger}.R.001"].name = f"VIS_{finger}_ik_pole.R"
-            edit_bones[f"VIS_{finger}_ik_pole.R"].hide_select = True
-
-            edit_bones[f"{finger}_ik_pole.R"].use_connect = False
-            edit_bones[f"VIS_{finger}_ik_pole.R"].use_connect = False
-
-            # tail = edit_bones[f"VIS_{finger}_ik_pole.R"].head.copy()
-            # head = edit_bones[f"VIS_{finger}_ik_pole.R"].tail.copy()
-            # edit_bones[f"VIS_{finger}_ik_pole.R"].head = head
-            # edit_bones[f"VIS_{finger}_ik_pole.R"].tail = tail
-            # print(edit_bones[f"VIS_{finger}_ik_pole.R"].head, edit_bones[f"VIS_{finger}_ik_pole.R"].tail)
-            context.active_object.data.collections_all["ORG"].is_visible = False
-
-            copy_bone_props(f"IK2-DT-{finger}2.R", edit_bones[f"{finger}_ik.R"], parent=f"{finger}_ik.R")
-            copy_bone_props(f"{finger}_STR.R", edit_bones[f"{finger}_master.R"], parent="ORG-hand.R")
-            copy_bone_props(f"IK2-ROT-{finger}2.R", edit_bones[f"{finger}_ik.R"], parent=f"IK2-DT-{finger}2.R")
-
-            copy_bone_props(f"IK1_{finger}.R", edit_bones[f"ORG-{finger}.R"], parent="ORG-hand.R")
-            copy_bone_props(f"IK1_{finger}1.R", edit_bones[f"ORG-{finger}1.R"], parent=f"IK1_{finger}.R")
-            copy_bone_props(f"IK1_{finger}2.R", edit_bones[f"ORG-{finger}2.R"], parent=f"IK1_{finger}1.R")
-            copy_bone_props(f"IK2_{finger}.R", edit_bones[f"ORG-{finger}.R"], parent="ORG-hand.R")
-            copy_bone_props(f"IK2_{finger}1.R", edit_bones[f"ORG-{finger}1.R"], parent=f"IK2_{finger}.R")
-            copy_bone_props(f"IK2_{finger}2.R", edit_bones[f"ORG-{finger}2.R"], parent=f"IK2-ROT-{finger}2.R")
-
-            for bone in edit_bones:
-                bone.select_head = False
-                bone.select_tail = False
-                bone.select = False
-            edit_bones[f"{finger}_STR.R"].tail = edit_bones[f"{finger}2.R"].tail
-            edit_bones[f"IK2_{finger}1.R"].select_head = True
-            edit_bones[f"IK1_{finger}2.R"].select_head = True
-            if finger != "finger0":
-                bpy.ops.transform.translate(value=(0, 0, -0.00009), orient_type='NORMAL')
-            edit_bones[f"IK2_{finger}1.R"].select_head = False
-            edit_bones[f"IK1_{finger}2.R"].select_head = False
-            edit_bones[f"{finger}_ik_pole.R"].parent = edit_bones[f"{finger}_STR.R"]
-            edit_bones[f"{finger}_ik_pole.R"].inherit_scale = 'NONE'
-            mode(mode="POSE")
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2-DT-{finger}2.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2-ROT-{finger}2.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK1_{finger}.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK1_{finger}1.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK1_{finger}2.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2_{finger}.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2_{finger}1.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"IK2_{finger}2.R"])
-            context.active_object.data.collections_all["ORG"].assign(bones[f"{finger}_STR.R"])
-
-            context.active_object.data.collections_all["ORG"].unassign(bones[f"{finger}_ik_pole.R"])
-            context.active_object.data.collections_all["ORG"].unassign(bones[f"VIS_{finger}_ik_pole.R"])
-
-
-            context.active_object.data.collections_all["Fingers"].assign(bones[f"{finger}_ik_pole.R"])
-            context.active_object.data.collections_all["Fingers"].assign(bones[f"VIS_{finger}_ik_pole.R"])
-
-            bone = pose_bones[f"{finger}_ik_pole.R"]
-            name = context.active_object.name
-            bone.custom_shape = bpy.data.objects.get(f"WGT-{context.active_object.name}_RIG_!thigh_ik_target.R")
-            bone.custom_shape_scale_xyz[0] = 0.5
-            bone.custom_shape_scale_xyz[1] = 0.5
-            bone.custom_shape_scale_xyz[2] = 0.5
-
-            bone = pose_bones[f"VIS_{finger}_ik_pole.R"]
-            bone.custom_shape = bpy.data.objects.get(f"WGT-{context.active_object.name}_RIG_VIS_!thigh_ik_pole.R")
-            
-            constraints = pose_bones[f"IK1_{finger}2.R"].constraints
-            const = constraints.new('IK')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik.R"
-            const.pole_target = context.active_object
-            const.pole_subtarget = f"{finger}_ik_pole.R"
-            const.pole_angle = -math.radians(90)
-            const.chain_count = 3
-            const.use_stretch = False
-
-            const = pose_bones[f"IK2-DT-{finger}2.R"].constraints.new('TRACK_TO')
-            const.target = context.active_object
-            const.subtarget = f"IK1_{finger}2.R"
-            const.track_axis = 'TRACK_NEGATIVE_Y'
-            const.use_target_z = True
-            const.up_axis = 'UP_Z'
-
-            const = pose_bones[f"IK2-ROT-{finger}2.R"].constraints.new('COPY_ROTATION')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik.R"
-            const.mix_mode = 'BEFORE'
-            const.target_space = 'LOCAL'
-            const.owner_space = 'LOCAL'
-
-            constraints = pose_bones[f"IK2_{finger}1.R"].constraints
-            const = constraints.new('IK')
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}2.R"
-            const.pole_target = context.active_object
-            const.pole_subtarget = f"{finger}_ik_pole.R"
-            const.pole_angle = -math.radians(90)
-            const.chain_count = 2
-            const.use_stretch = False
-            
-
-            constraints = pose_bones[f"{finger}_STR.R"].constraints
-            const = constraints.new('STRETCH_TO')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik.R"
-            const.use_bulge_min = True
-            const.use_bulge_max = True
-
-            const = constraints.new('LIMIT_SCALE')
-            const.use_max_y = True
-            const.max_y = 1.0
-            const.use_transform_limit = True
-
-            constraints = pose_bones[f"VIS_{finger}_ik_pole.R"].constraints
-            const = constraints.new('STRETCH_TO')
-            const.target = context.active_object
-            const.subtarget = f"{finger}_ik_pole.R"
-            const.use_bulge_min = True
-            const.use_bulge_max = True
-
-            const = pose_bones[f"ORG-{finger}.R"].constraints.new("COPY_TRANSFORMS")
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}.R"
-            driver = const.driver_add("influence").driver
-            driver.type = 'SCRIPTED'
-            driver.expression = "ik"
-            var = driver.variables.new()
-            var.name = "ik"
-            var.type = "SINGLE_PROP"
-            var.targets[0].id_type = "OBJECT"
-            var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-            var.targets[0].data_path = f'pose.bones["{finger}_ik.R"]["FK_IK"]'
-
-            const = pose_bones[f"ORG-{finger}1.R"].constraints.new("COPY_TRANSFORMS")
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}1.R"
-            driver = const.driver_add("influence").driver
-            driver.type = 'SCRIPTED'
-            driver.expression = "ik"
-            var = driver.variables.new()
-            var.name = "ik"
-            var.type = "SINGLE_PROP"
-            var.targets[0].id_type = "OBJECT"
-            var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-            var.targets[0].data_path = f'pose.bones["{finger}_ik.R"]["FK_IK"]'
-
-            const = pose_bones[f"ORG-{finger}2.R"].constraints.new("COPY_TRANSFORMS")
-            const.target = context.active_object
-            const.subtarget = f"IK2_{finger}2.R"
-            driver = const.driver_add("influence").driver
-            driver.type = 'SCRIPTED'
-            driver.expression = "ik"
-            var = driver.variables.new()
-            var.name = "ik"
-            var.type = "SINGLE_PROP"
-            var.targets[0].id_type = "OBJECT"
-            var.targets[0].id = bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name]
-            var.targets[0].data_path = f'pose.bones["{finger}_ik.R"]["FK_IK"]'
-            pose_bones[f"ORG-{finger}2.R"].constraints.remove(pose_bones[f"ORG-{finger}2.R"].constraints["FingerIK"])
-
-            mode(mode="EDIT")
-        
-
-        # ###############################
-        # # ARM IK FIX
-        # ###############################
-        # driver = pose_bones["MCH-forearm_ik.L"].constraints["IK"].driver_add("use_stretch").driver
-        # stretch_driver(driver)
-        # driver = pose_bones["MCH-forearm_ik.L"].constraints["IK.001"].driver_add("use_stretch").driver
-        # stretch_driver(driver)
-        # driver = pose_bones["MCH-forearm_ik.R"].constraints["IK"].driver_add("use_stretch").driver
-        # stretch_driver(driver, side="R")
-        # driver = pose_bones["MCH-forearm_ik.R"].constraints["IK.001"].driver_add("use_stretch").driver
-        # stretch_driver(driver, side="R")
-
-        # # ##############################
-        # # LEG IK FIX
-        # # ##############################
-        # driver = pose_bones["MCH-calf_ik.L"].constraints["IK"].driver_add("use_stretch").driver
-        # stretch_driver(driver, legs=True)
-        # driver = pose_bones["MCH-calf_ik.L"].constraints["IK.001"].driver_add("use_stretch").driver
-        # stretch_driver(driver, legs=True)
-        # driver = pose_bones["MCH-calf_ik.R"].constraints["IK"].driver_add("use_stretch").driver
-        # stretch_driver(driver, legs=True, side="R")
-        # driver = pose_bones["MCH-calf_ik.R"].constraints["IK.001"].driver_add("use_stretch").driver
-        # stretch_driver(driver, legs=True, side="R")
-
-        # constraints = pose_bones["MCH-toe0_ik_parent.L"].constraints
-        # constraints.remove(constraints["Copy Transforms"])
-        # const = constraints.new('COPY_ROTATION')
-        # const.target = bpy.data.objects[context.scene.byanon_active_storm_rig.name]
-        # const.subtarget = "MCH-heel_roll1.L"
-        # const.target_space = 'LOCAL_OWNER_ORIENT'
-        # const.owner_space = 'LOCAL'
-
-        # const = constraints.new('COPY_SCALE')
-        # const.target = bpy.data.objects[context.scene.byanon_active_storm_rig.name]
-        # const.subtarget = "MCH-heel_roll1.L"
-
-        # constraints = pose_bones["MCH-toe0_ik_parent.R"].constraints
-        # constraints.remove(constraints["Copy Transforms"])
-        # const = constraints.new('COPY_ROTATION')
-        # const.target = bpy.data.objects[context.scene.byanon_active_storm_rig.name]
-        # const.subtarget = "MCH-heel_roll1.R"
-        # const.target_space = 'LOCAL_OWNER_ORIENT'
-        # const.owner_space = 'LOCAL'
-
-        # const = constraints.new('COPY_SCALE')
-        # const.target = bpy.data.objects[context.scene.byanon_active_storm_rig.name]
-        # const.subtarget = "MCH-heel_roll1.R"
-        # pose_bones["MCH-calf_ik.L"].ik_stiffness_x = .99
-        # pose_bones["MCH-calf_ik.R"].ik_stiffness_x = .99
-
-        mode(mode='EDIT')
         copy_bone_props("root_parent", edit_bones["root"],set_as_parent = True)
         edit_bones["root"].name = "root_dupe"
         edit_bones["root_parent"].name = "root"
@@ -1661,49 +958,38 @@ class STORM_Rig_Generator(bpy.types.Operator):
             context.view_layer.objects.active = obj_rigify
             cr_object.select_set(True)
             bpy.ops.object.join()
-        for bone in bones:
-            if not (bones.get(bone.name.replace("!", "")) or "Extras" in bone.collections):
-                bone.name = bone.name.replace("!", "")
+        _strip_bone_markers(bones)
         for i in obj_rigify.children:
             i.modifiers["Armature"].object = obj_rigify
-        dct = {}
-        lst = []
-        lst_start = []
-
-        mode(mode='POSE')
-        for bone in pose_bones:
-            if bone.get("physics_bone") and bone.name.startswith("!"):
-                lst.append(bone.name)
-        for bone in pose_bones:
-            if bone.get('parent') and "ORG" not in bone.name and bone.name.startswith("CR_"):
-                dct["CR_ROOT-"+bone.name.removeprefix("CR_")] = "ORG-"+bone["parent"]
-            # elif bone.get('parent') and bone.name.startswith("!CR_"):
-            #     dct[bone.name] = "ORG-"+bone["parent"]
-            #     const = bone.constraints.new('LOCKED_TRACK')
-            #     const.target = bone.constraints.get("Damped Track").target
-            #     const.subtarget = bone.constraints.get("Damped Track").subtarget
-            #     const.track_axis = bone.constraints.get("Damped Track").track_axis
-            #     const.lock_axis = "LOCK_X"
-            #     bone.constraints.get("Damped Track").enabled = False
-        if context.scene.byanon_physics_toggle:       
+        mode(mode="POSE")
+        if context.scene.byanon_physics_toggle:
+            root_parents = {}
+            physics_bones = []
+            lst_start = []
+            for bone in pose_bones:
+                if bone.get("physics_bone") and bone.name.startswith("!"):
+                    physics_bones.append(bone.name)
+                if bone.get("parent") and "ORG" not in bone.name and bone.name.startswith("CR_"):
+                    root_parents["CR_ROOT-" + bone.name.removeprefix("CR_")] = "ORG-" + bone["parent"]
             mode(mode='EDIT')
-            for bone, parent in dct.items():
+            for bone, parent in root_parents.items():
                 print(bone, parent)
                 edit_bones[bone].parent = edit_bones[parent]
 
-            for bone in lst:
+            for bone in physics_bones:
                 print("error bone: ",bone)
                 copy_bone_props(bone+"_parent", edit_bones[bone], set_as_parent = True, parent = edit_bones[bone].parent.name)
                 
             mode(mode='POSE')
-            for bone in lst:
+            for bone in physics_bones:
                 obj_rigify.data.collections_all["ORG"].assign(bones[bone+"_parent"])
             for bone in pose_bones:
                 if bone.name.startswith("!"):
                     if bone.get("physics_chain_start"):
                         lst_start.append(bone.name)
             print("lst_start: ", lst_start)
-            for bone in lst:
+            chain_starts = set(lst_start)
+            for bone in physics_bones:
                 parent_bone = pose_bones[bone+"_parent"]
                 const = parent_bone.constraints.new("COPY_TRANSFORMS")
                 const.target = obj_rigify
@@ -1713,12 +999,12 @@ class STORM_Rig_Generator(bpy.types.Operator):
                 drv.type = 'AVERAGE'
                 var = drv.variables.new()
                 var.targets[0].id = context.active_object
-                if bone in lst_start:
+                if bone in chain_starts:
                     var.targets[0].data_path = f"pose.bones[\"{bone}\"][\"physics\"]"
                 else:
                     for b in pose_bones[bone].parent_recursive:
                         print(f"b.parent ({bone}): ",b)
-                        if "!"+b.name.removeprefix("ORG-") in lst_start:
+                        if "!"+b.name.removeprefix("ORG-") in chain_starts:
                             print("b.name: ",b)
                             pose_bones["!"+b.name.removeprefix("ORG-")]["physics"] = 1.0
                             var.targets[0].data_path = f"pose.bones[\"{'!'+b.name.removeprefix('ORG-')}\"][\"physics\"]"
@@ -1798,63 +1084,212 @@ class STORM_Rig_Bonemerger(bpy.types.Operator):
 class STORM_Rig_Transfer(bpy.types.Operator):
     bl_idname = "byanon.storm_rig_transfer"
     bl_label = "Animation transfer"
-    bl_description = "Applies animation from the basic STORM armature to the Rigify rig"
+    bl_description = "Bake STORM animation onto the Rigify rig and attach the source armature"
     bl_options = {"UNDO"}
 
-    @classmethod
-    def poll(cls, context):
-        return True
-
     def execute(self, context):
-        context.scene.col_prop.collections = bpy.data.objects[context.scene.byanon_active_storm_armature.name].users_collection[0].name
-        context.scene.col_prop.armatures = context.scene.byanon_active_storm_armature.name
+        scene = context.scene
+        source_data = scene.byanon_active_storm_armature
+        rig_data = scene.byanon_active_storm_rig
+        source = bpy.data.objects.get(source_data.name) if source_data else None
+        rig = bpy.data.objects.get(rig_data.name) if rig_data else None
+        if (not source or not rig or source == rig or source.data != source_data or rig.data != rig_data
+                or not source.users_collection):
+            self.report({"ERROR"}, "Choose a STORM armature and its generated rig.")
+            return {"CANCELLED"}
+        if not rig.visible_get(view_layer=context.view_layer):
+            self.report({"ERROR"}, "Make the generated rig visible in the current view layer.")
+            return {"CANCELLED"}
+        if any(obj.animation_data and obj.animation_data.use_tweak_mode for obj in (source, rig)):
+            self.report({"ERROR"}, "Exit NLA Tweak Mode before transferring animation.")
+            return {"CANCELLED"}
+
+        previous_mode = context.object.mode if context.object else 'OBJECT'
+        if previous_mode != 'OBJECT':
+            mode(mode='OBJECT')
+        scene.col_prop.collections = source.users_collection[0].name
+        scene.col_prop.armatures = source.name
         bpy.ops.object.remove_char_code()
-        
-        storm_arm = context.scene.byanon_active_storm_armature
-        storm_rig = context.scene.byanon_active_storm_rig
-        # storm_arm.select_set(True)
-        # context.view_layer.objects.active = storm_arm
-        # bpy.ops.byanon.storm_rig_unbonemerger()
+        source = bpy.data.objects[scene.byanon_active_storm_armature.name]
+        try:
+            with visible_source(context, source):
+                count = self._transfer(context, source, rig)
+        except (RuntimeError, KeyError) as exc:
+            if previous_mode != 'OBJECT' and context.object:
+                mode(mode=previous_mode)
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
 
-        bpy.data.objects[storm_rig.name].pose.bones["thigh_parent.L"]["IK_FK"] = 1.0
-        bpy.data.objects[storm_rig.name].pose.bones["thigh_parent.R"]["IK_FK"] = 1.0
-        bpy.data.objects[storm_rig.name].pose.bones["upperarm_parent.L"]["IK_FK"] = 1.0
-        bpy.data.objects[storm_rig.name].pose.bones["upperarm_parent.R"]["IK_FK"] = 1.0
-        bpy.data.objects[storm_rig.name].pose.bones["upperarm_parent.L"]["IK_Stretch"] = 0
-        bpy.data.objects[storm_rig.name].pose.bones["upperarm_parent.L"]["pole_vector"] = True
-        bpy.data.objects[storm_rig.name].pose.bones["upperarm_parent.R"]["IK_Stretch"] = 0
-        bpy.data.objects[storm_rig.name].pose.bones["upperarm_parent.R"]["pole_vector"] = True
+        self.report({"INFO"}, f"Baked animation on {count} controls")
+        return {"FINISHED"}
 
-        bpy.data.objects[storm_rig.name].pose.bones["thigh_parent.L"]["IK_Stretch"] = 0
-        bpy.data.objects[storm_rig.name].pose.bones["thigh_parent.L"]["pole_vector"] = True
-        bpy.data.objects[storm_rig.name].pose.bones["thigh_parent.R"]["IK_Stretch"] = 0
-        bpy.data.objects[storm_rig.name].pose.bones["thigh_parent.R"]["pole_vector"] = True
-        new_object = bpy.data.objects[storm_rig.name].copy()
-        new_object.name = new_object.name.removesuffix(".001") + "_INT"
+    def _transfer(self, context, source, rig):
+        scene = context.scene
+        frames = transfer_frames(source, scene)
+        frame, subframe = scene.frame_current, scene.frame_subframe
+        previous_active = context.view_layer.objects.active
+        previous_selection = tuple(context.selected_objects)
+        auto_key = scene.tool_settings.use_keyframe_insert_auto
+        anim = rig.animation_data_create()
+        previous_action = anim.action
+        previous_slot = getattr(anim, "action_slot", None)
+        previous_blend = anim.action_blend_type
+        previous_influence = anim.action_influence
+        limb_controls = ("thigh_parent.L", "thigh_parent.R", "upperarm_parent.L", "upperarm_parent.R")
+        fk_settings = {"IK_FK": 1.0, "IK_Stretch": 0, "pole_vector": True}
+        previous_fk = {name: {key: rig.pose.bones[name][key] for key in fk_settings}
+                       for name in limb_controls}
+        selected = {bone.name: is_pose_bone_selected(bone) for bone in rig.pose.bones}
+        legacy = self._legacy_intermediates(source, rig)
+        legacy_links = [(bone, con, con.target) for bone in rig.pose.bones for con in bone.constraints
+                        if con.name in _BONEMERGE_TYPES and con.target in legacy]
+        reverse_links = [con for bone in source.pose.bones for con in bone.constraints
+                         if con.name in _BONEMERGE_TYPES and con.target == rig]
+        ignored = {con for _, con, _ in legacy_links}
+        driver_paths = {curve.data_path for curve in anim.drivers}
+        eligible = [bone for bone in rig.pose.bones
+                    if not _exclude_from_transfer(bone.bone)
+                    and all(con in ignored for con in bone.constraints)
+                    and not any(bone.path_from_id(channel) in driver_paths for channel in _TRANSFORMS)]
+        if not eligible:
+            raise RuntimeError("The rig has no eligible controls to bake.")
+
+        previous_pose = {bone.name: _snapshot(bone, _TRANSFORMS) for bone in eligible}
+        links = []
+        intermediate = None
+        baked = None
+        success = False
+        try:
+            scene.tool_settings.use_keyframe_insert_auto = False
+            # Removing the target dependency avoids a source → rig → source cycle.
+            for con in reverse_links:
+                con.target = None
+            for _, con, _ in legacy_links:
+                con.target = None
+            anim.action = None
+            for name in limb_controls:
+                for key, value in fk_settings.items():
+                    rig.pose.bones[name][key] = value
+
+            intermediate = rig.copy()
+            intermediate.name = rig.name + "_INT"
+            intermediate.data = rig.data.copy()
+            intermediate.data.name = intermediate.name
+            self._prepare_intermediate(context, source, intermediate)
+            mode(mode='OBJECT')
+
+            # Keep skipped parents on their native rig constraints while sampling.
+            # Visual keys are local to the parent's evaluated pose at each frame.
+            for bone in eligible:
+                for key in _BONEMERGE_TYPES:
+                    links.append((bone, _set_bonemerge_constraint(bone, intermediate, key)))
+            eligible_names = set(previous_pose)
+            for bone in rig.pose.bones:
+                set_pose_bone_selected(bone, bone.name in eligible_names)
+            baked = bpy.data.actions.new(f"{rig.name} - STORM Transfer")
+            self._bake(context, rig, baked, frames)
+            anim.action_influence = 1.0
+            success = True
+        finally:
+            if intermediate and intermediate.mode != 'OBJECT':
+                mode(mode='OBJECT')
+            for bone, con in links:
+                bone.constraints.remove(con)
+            for bone, con, target in legacy_links:
+                if success:
+                    bone.constraints.remove(con)
+                else:
+                    con.target = target
+            for con in reverse_links:
+                con.target = rig
+            if success:
+                for obj in legacy:
+                    self._remove_intermediate(obj)
+            if intermediate:
+                self._remove_intermediate(intermediate)
+            if not success:
+                anim.action = previous_action
+                if hasattr(anim, "action_slot"):
+                    anim.action_slot = previous_slot
+                anim.action_blend_type = previous_blend
+                anim.action_influence = previous_influence
+                if baked:
+                    bpy.data.actions.remove(baked)
+                for name, channels in previous_pose.items():
+                    _set_channels(rig.pose.bones[name], channels)
+                for name, settings in previous_fk.items():
+                    for key, value in settings.items():
+                        rig.pose.bones[name][key] = value
+                bpy.ops.object.select_all(action='DESELECT')
+                for obj in previous_selection:
+                    obj.select_set(True)
+                context.view_layer.objects.active = previous_active
+            for bone in rig.pose.bones:
+                set_pose_bone_selected(bone, selected[bone.name])
+            scene.tool_settings.use_keyframe_insert_auto = auto_key
+            scene.frame_set(frame, subframe=subframe)
+
+        if previous_action and previous_action.library is None:
+            previous_action.use_fake_user = True
+        bonemerge(source, rig)
+        bpy.ops.object.select_all(action='DESELECT')
+        rig.select_set(True)
+        context.view_layer.objects.active = rig
+        mode(mode='POSE')
+        context.view_layer.update()
+        return len(eligible)
+
+    @staticmethod
+    def _bake(context, rig, action, frames):
+        options = anim_utils.BakeOptions(
+            only_selected=True, do_pose=True, do_object=False, do_visual_keying=True,
+            do_constraint_clear=False, do_parents_clear=False, do_clean=False,
+            do_location=True, do_rotation=True, do_scale=True, do_bbone=False, do_custom_props=False,
+        )
+        with closing(anim_utils.bake_action_iter(rig, action=action, bake_options=options)) as bake:
+            bake.send(None)
+            for frame in frames:
+                whole = math.floor(frame)
+                context.scene.frame_set(whole, subframe=frame - whole)
+                context.view_layer.update()
+                bake.send(frame)
+            bake.send(None)
+
+    @staticmethod
+    def _legacy_intermediates(source, rig):
+        candidates = {con.target for bone in rig.pose.bones for con in bone.constraints
+                      if con.name in _BONEMERGE_TYPES and con.target and con.target != rig
+                      and con.target.type == 'ARMATURE' and re.search(r"_INT(?:\.\d+)?$", con.target.name)}
+        return {obj for obj in candidates if obj != source
+                and any(con.name in _BONEMERGE_TYPES and con.target == source
+                        for bone in obj.pose.bones for con in bone.constraints)}
+
+    @staticmethod
+    def _remove_intermediate(obj):
+        armature = obj.data
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if armature.users == int(armature.use_fake_user):
+            bpy.data.armatures.remove(armature)
+
+    @staticmethod
+    def _prepare_intermediate(context, source, new_object):
         context.collection.objects.link(new_object)
-        new_armature = new_object.data.id_data.copy()
-        new_armature.name = new_object.name
-        new_object.data = new_armature
+        new_armature = new_object.data
         new_armature.display_type = 'OCTAHEDRAL'
+        if new_object.animation_data:
+            new_object.animation_data.use_nla = False
+        bpy.ops.object.select_all(action='DESELECT')
         new_object.select_set(True)
         context.view_layer.objects.active = new_object
         bpy.ops.object.mode_set(mode='EDIT', toggle=False)
-        # new_armature.animation_data.action = None
         new_armature.animation_data_clear()
-        edit_bones = context.active_object.data.edit_bones
-        pose_bones = context.active_object.pose.bones
-        bones = context.active_object.data.bones
-
-        pose_bones["thigh_parent.L"]["IK_FK"] = 1.0
-        pose_bones["thigh_parent.R"]["IK_FK"] = 1.0
-        pose_bones["upperarm_parent.L"]["IK_FK"] = 1.0
-        pose_bones["upperarm_parent.R"]["IK_FK"] = 1.0
+        # No edits to bone names or membership until the transfer is complete.
+        edit_bones = {b.name: b for b in new_armature.edit_bones}
+        pose_bones = new_object.pose.bones
+        bones = new_armature.bones
 
         for bone in pose_bones:
-            bone.location.zero()
-            bone.rotation_euler.zero()
-            bone.rotation_quaternion = (1,0,0,0)
-            bone.scale = (1,1,1)
+            _set_channels(bone, _TRANSFORMS)
 
         for bone in bones:
             if bpy.app.version[0] < 4:
@@ -1869,30 +1304,14 @@ class STORM_Rig_Transfer(bpy.types.Operator):
                     print(bone.name)
 
         for bone in pose_bones:
-            for con in bone.constraints:
-                if con.name == "Copy Scale Parent":
-                    bone.constraints.remove(con)
-        edit_bones["finger0_ik.L"].parent = edit_bones["l finger02"]
-        edit_bones["finger1_ik.L"].parent = edit_bones["l finger12"]
-        edit_bones["finger2_ik.L"].parent = edit_bones["l finger22"]
-        edit_bones["finger3_ik.L"].parent = edit_bones["l finger32"]
-        edit_bones["finger4_ik.L"].parent = edit_bones["l finger42"]
-        edit_bones["finger0_ik_pole.L"].parent = edit_bones["l finger01"]
-        edit_bones["finger1_ik_pole.L"].parent = edit_bones["l finger11"]
-        edit_bones["finger2_ik_pole.L"].parent = edit_bones["l finger21"]
-        edit_bones["finger3_ik_pole.L"].parent = edit_bones["l finger31"]
-        edit_bones["finger4_ik_pole.L"].parent = edit_bones["l finger41"]
+            constraint = bone.constraints.get("Copy Scale Parent")
+            if constraint:
+                bone.constraints.remove(constraint)
 
-        edit_bones["finger0_ik.R"].parent = edit_bones["r finger02"]
-        edit_bones["finger1_ik.R"].parent = edit_bones["r finger12"]
-        edit_bones["finger2_ik.R"].parent = edit_bones["r finger22"]
-        edit_bones["finger3_ik.R"].parent = edit_bones["r finger32"]
-        edit_bones["finger4_ik.R"].parent = edit_bones["r finger42"]
-        edit_bones["finger0_ik_pole.R"].parent = edit_bones["r finger01"]
-        edit_bones["finger1_ik_pole.R"].parent = edit_bones["r finger11"]
-        edit_bones["finger2_ik_pole.R"].parent = edit_bones["r finger21"]
-        edit_bones["finger3_ik_pole.R"].parent = edit_bones["r finger31"]
-        edit_bones["finger4_ik_pole.R"].parent = edit_bones["r finger41"]
+        for side, prefix in (("L", "l "), ("R", "r ")):
+            for control, segment in (("ik", 2), ("ik_pole", 1)):
+                for i in range(5):
+                    edit_bones[f"finger{i}_{control}.{side}"].parent = edit_bones[f"{prefix}finger{i}{segment}"]
 
         edit_bones["hand_ik.L"].parent = edit_bones["l hand"]
         edit_bones["clavicle.L"].parent = edit_bones["l clavicle"]
@@ -1937,50 +1356,32 @@ class STORM_Rig_Transfer(bpy.types.Operator):
         edit_bones["spine_fk"].parent = edit_bones["spine"]
         edit_bones["tweak_spine"].parent = edit_bones["spine"]
 
+        # Resolve optional extras last. They may override an explicit mapping.
         for bone in bones:
-            extras = False
-            if bpy.app.version[0] >3:
-                if "Extras" in bone.collections:
-                    extras = True
+            name = bone.name
+            if "ORG" in name or "DEF" in name or "t0" in name:
+                continue
+            if "finger" not in name:
+                if bpy.app.version[0] >= 4:
+                    if "Extras" not in bone.collections:
+                        continue
+                elif not pose_bones[name].get("extra"):
+                    continue
+            if ".L" in name:
+                parent = "l " + name.removesuffix(".L").removeprefix("!")
+            elif ".R" in name:
+                parent = "r " + name.removesuffix(".R").removeprefix("!")
             else:
-                extras = bool(pose_bones[bone.name].get("extra"))
-            if (extras or "finger" in bone.name) and "ORG" not in bone.name and "DEF" not in bone.name and "t0" not in bone.name:
-                if ".L" in bone.name:
-                    if bones.get("l " + bone.name.removesuffix(".L").removeprefix("!")):
-                        edit_bones[bone.name].parent = edit_bones["l " + bone.name.removesuffix(".L").removeprefix("!")]
-                elif ".R" in bone.name:
-                    if bones.get("r " + bone.name.removesuffix(".R") .removeprefix("!")):
-                        edit_bones[bone.name].parent = edit_bones["r " + bone.name.removesuffix(".R").removeprefix("!")]
-                else:
-                    if bones.get(bone.name.removeprefix("!")):
-                        edit_bones[bone.name].parent = edit_bones[bone.name.removeprefix("!")]
+                parent = name.removeprefix("!")
+            if parent in edit_bones:
+                edit_bones[name].parent = edit_bones[parent]
 
-        bonemerge(context.active_object, bpy.data.objects[storm_arm.name], subtarget = 1, only_1_layer = True)
-
-        bonemerge(bpy.data.objects[storm_rig.name], context.active_object, subtarget = 2)
-
-
-        for bone in bpy.data.objects[storm_rig.name].pose.bones:
-            nxt = False
-            if bpy.app.version[0] > 3:
-                lst = []
-                for col in bones[bone.name].collections:
-                    lst.append(col.name)
-                if len(list(set(lst) & set(["STORM", "DEF", "ORG", "MCH"]))) > 0:
-                    nxt = True
-            else:
-                if bones[bone.name].layers[0] or bones[bone.name].layers[29] or bones[bone.name].layers[30] or bones[bone.name].layers[31]:
-                    nxt = True
-            if nxt:
-                for i in bone.constraints:
-                    if "BONEMERGE" in i.name:
-                        bone.constraints.remove(i)
-        return {"FINISHED"}
+        bonemerge(new_object, source, only_1_layer=True)
 
 class STORM_Rig_Unbonemerger(bpy.types.Operator):
     bl_idname = "byanon.storm_rig_unbonemerger"
     bl_label = "Unbonemerge"
-    bl_description = "Use this after baking the transferred animation on the Rigify rig, to remove unnecessary constraints on non-baked bones (Requiered)"
+    bl_description = "Remove Bonemerger constraints from the active armature"
     bl_options = {"UNDO"}
 
     @classmethod
@@ -1989,9 +1390,7 @@ class STORM_Rig_Unbonemerger(bpy.types.Operator):
 
     def execute(self, context):
         for bone in bpy.context.active_object.pose.bones:
-            for i in bone.constraints:
-                if "BONEMERGE" in i.name:
-                    bone.constraints.remove(i)
+            _remove_bonemerge(bone)
         return {"FINISHED"}
 
 
