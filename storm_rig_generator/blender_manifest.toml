@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "storm_rig_generator"
-version = "2.1.0"
+version = "2.1.1"
 
 name = "STORM Rig Generator"
 tagline = "Generate Rigify controls and bake animation for STORM armatures"

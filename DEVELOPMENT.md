@@ -45,7 +45,7 @@ Each successful transfer assigns a new action on the rig and keeps any previous 
 - **Twist falloff.** The five weights live together in `configure_twists`. Arms and sleeves start at 02 and feet start at 01. Only the three distal foot bones copy Z without a damped track. Orientation and constraint targets differ for the proximal arm bones.
 - **Stretch.** Change the chain tuples and the driver threshold together in `rig_limbs.py`. Both `IK` and `IK.001` use world-space Y scale and the exact expression `distance>1.001`.
 - **Fingers.** Change geometry in `_create_finger` and constraint wiring in `_configure_finger`. Thumb zero skips the small joint offset. Blender computes the NORMAL orientation from the active bone. Replacing the extrusion with a world-axis offset changes the pole location.
-- **Face variants.** Start with `storm1_eyes` and `storm1_lips` in `fix_symmetry`. The eye mesh prefix comes from the parent of the source pelvis. The eye node groups, controller objects and shader inputs must keep matching names.
+- **Face variants.** Start with `storm1_eyes` and `storm1_lips` in `fix_symmetry`. After symmetry, `_connect_face_controls` restores Copy Transforms on the ORG parents of STORM facial outputs. Repair Face Controls runs the same function on existing rigs. The eye mesh prefix comes from the parent of the source pelvis. The eye node groups, controller objects and shader inputs must keep matching names.
 - **Physics.** `physics.py` extracts chains and the generator joins CloudRig output. Check the hidden `byanon_physics_toggle` on a disposable scene with CloudRig installed. The default path skips chain metadata scans.
 
 ## Performance and behavior checks
@@ -91,6 +91,13 @@ For animated input, compare manual transfer to the single-click adapter using tw
 
 ```powershell
 & $blender -b --factory-startup --python-exit-code 1 --python tests/blender_regression.py -- . "$env:TEMP\storm-transfer.json" --animated --manual --transfer-edges
+```
+
+Use `--face-motion` to pose 19 controls and check the evaluated vertices of a mesh weighted to the source armature. The test also removes a brow link, repairs it twice and verifies that the control works again with a single constraint.
+
+```powershell
+& $blender -b --factory-startup --python-exit-code 1 --python tests/blender_regression.py -- . "$env:TEMP\storm-face.json" --face-motion --static-only
+& $blender -b --factory-startup --python-exit-code 1 --python tests/blender_regression.py -- . "$env:TEMP\storm1-face.json" --face-motion --storm1 --animated
 ```
 
 To inspect a mismatch, run these commands from the candidate root. Drop `--face --sleeves` for the body case, or add `--storm1` for the older naming scheme.

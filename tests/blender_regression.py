@@ -9,6 +9,8 @@ import bpy
 
 assert bpy.app.background and not bpy.data.filepath, "Use a fresh background process"
 args = sys.argv[sys.argv.index("--") + 1:]
+if "--face-motion" in args and "--face" not in args:
+    args.append("--face")
 sys.path.insert(0, str(Path(args[0]).resolve()))
 import storm_rig_generator as storm
 
@@ -197,9 +199,12 @@ region = next(r for r in area.regions if r.type == "WINDOW")
 with bpy.context.temp_override(area=area, region=region):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from animated_source import check_root_visibility, run, verify_finalized
+    from face_motion import check_face_motion
     if "--animated" in args:
         state = run(storm, source, "--nla" in args, "--manual" in args, snapshot, sample_motion,
                     edges="--transfer-edges" in args)
+        if "--face-motion" in args:
+            check_face_motion(source, bpy.data.objects[bpy.context.scene.byanon_active_storm_rig.name])
     else:
         start = perf_counter()
         assert bpy.ops.byanon.storm_rig_adapter() == {"FINISHED"}
@@ -209,6 +214,8 @@ with bpy.context.temp_override(area=area, region=region):
         assert "root_pivot" in rig.pose.bones and "finger4_ik_pole.R" in rig.pose.bones
         state = dict(rig=snapshot(rig), source=snapshot(source))
         if "--face" in args:
+            if "--face-motion" in args:
+                check_face_motion(source, rig)
             assert "EYE_CTRL_PARENT" in rig.pose.bones
             for side in ("l", "r"):
                 eye = bpy.data.objects["demo_t0 eye_" + side]

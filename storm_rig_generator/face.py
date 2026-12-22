@@ -63,6 +63,54 @@ def _lip_controls(edits, side):
     mode(mode="POSE")
 
 
+def _connect_face_controls(rig):
+    """Restore the Rigify links after face symmetry has finalized the names."""
+    # These intermediate controls remain in Extras even on a generated face.
+    extras = {"!head1", "!face01", "!face02", "!face03", "!eye_l", "!eye_r"}
+    count = 0
+    for output in rig.pose.bones:
+        # Body cleanup removes Copy Transforms constraints on ORG bones.
+        # Facial outputs still inherit from those bones after symmetry.
+        original = output.parent
+        if "STORM" not in output.bone.collections or not original or not original.name.startswith("ORG-"):
+            continue
+        name = "!" + original.name.removeprefix("ORG-")
+        if name == "!eye_None.R" and output.name == "eye_r11":
+            # Existing STORM 1 rigs used the literal 'None' for this index.
+            name = "!eye_11.R"
+        control = rig.pose.bones.get(name)
+        if not control or ("Face" not in control.bone.collections and name not in extras):
+            continue
+        if any(c.type == "COPY_TRANSFORMS" for c in original.constraints):
+            continue
+        link = original.constraints.new("COPY_TRANSFORMS")
+        link.target = rig
+        link.subtarget = name
+        count += 1
+    return count
+
+
+class RepairFaceControls(bpy.types.Operator):
+    bl_idname = "byanon.repair_face_controls"
+    bl_label = "Repair Face Controls"
+    bl_description = "Reconnect missing facial constraints on the active STORM rig without regenerating it"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        rig = context.active_object
+        return (rig is not None and rig.type == "ARMATURE" and rig.is_editable
+                and rig.mode in {"OBJECT", "POSE"}
+                and "Face" in rig.data.collections_all and "STORM" in rig.data.collections_all
+                and "!face01_CTRL" in rig.pose.bones and "JAW_TARGET" in rig.pose.bones)
+
+    def execute(self, context):
+        count = _connect_face_controls(context.active_object)
+        context.view_layer.update()
+        self.report({"INFO"}, f"Restored {count} missing face control links")
+        return {"FINISHED"}
+
+
 class FaceGenerator(bpy.types.Operator):
     bl_idname = "byanon.face_rig_generator"
     bl_label = "My Class Name"
@@ -75,8 +123,8 @@ class FaceGenerator(bpy.types.Operator):
 
     def execute(self, context):
         arm = context.active_object
-        col = arm.data.collections_all["Face"]
         self.fix_symmetry(arm)
+        _connect_face_controls(arm)
         return {"FINISHED"}
 
     def fix_symmetry(self, arm):
@@ -125,7 +173,7 @@ class FaceGenerator(bpy.types.Operator):
             elif name[-3] == "r" and name[-2:].isdigit():
                 index = name[-2:]
                 if is_storm1 and "eye" in name:
-                    index = str(storm1_eyes.get(index))
+                    index = storm1_eyes.get(index, index)
                 bone.name = name[:-3] + index + ".R"
         mode(mode="EDIT")
         bpy.ops.armature.symmetrize(direction='NEGATIVE_X')
@@ -501,7 +549,7 @@ class BakeEyes(bpy.types.Operator):
         self.execute(context)
         return {"FINISHED"}
 
-classes = [FaceGenerator, BakeEyes]
+classes = [FaceGenerator, RepairFaceControls, BakeEyes]
 def register():
     for i in classes:
         bpy.utils.register_class(i)

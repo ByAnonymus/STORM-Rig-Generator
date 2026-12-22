@@ -8,7 +8,7 @@
       "id": "storm_rig_generator",
       "name": "STORM Rig Generator",
       "tagline": "Generate Rigify controls and bake animation for STORM armatures",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "type": "add-on",
       "maintainer": "ByAnon",
       "license": [
@@ -23,9 +23,9 @@
         "Rigging",
         "Animation"
       ],
-      "archive_url": "https://github.com/ByAnonymus/STORM-Rig-Generator/releases/download/2.1.0/storm_rig_generator_2.1.0.zip",
-      "archive_size": 143085,
-      "archive_hash": "sha256:26934b11eb106f0ad2823b824873f5ed6c303ad3b739e5565a745217593ca110"
+      "archive_url": "https://github.com/ByAnonymus/STORM-Rig-Generator/releases/download/2.1.1/storm_rig_generator_2.1.1.zip",
+      "archive_size": 143765,
+      "archive_hash": "sha256:1b7f3d0b1265490250c964f583943a374da1a081d41ab5d19205fdb1f3768e47"
     }
   ]
 }
